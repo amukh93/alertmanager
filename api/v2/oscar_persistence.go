@@ -60,6 +60,8 @@ type persistenceEvent struct {
 }
 
 type nativePersistence struct {
+	scan         *os.File
+	compatible   func() bool
 	claimed      int64
 	debt         atomic.Bool
 	serial       uint64
@@ -164,7 +166,7 @@ func (p *nativePersistence) prepare(a *alert.Alert) (persistenceEvent, error) {
 	if exists && managed && a.ManagedMember.Generation < old.ManagedGeneration {
 		return persistenceEvent{}, errStale
 	}
-	if exists && !managed && old.ReceiptID != "" {
+	if exists && !managed && (old.ReceiptID != "" || p.active.Revision > 0) {
 		if a.StartsAt.Before(old.StartsAt) || resolved && !a.StartsAt.Equal(old.StartsAt) {
 			return persistenceEvent{}, errStale
 		}
@@ -186,7 +188,7 @@ func (p *nativePersistence) prepare(a *alert.Alert) (persistenceEvent, error) {
 		}
 		if !resolved {
 			rules := p.active.Candidates(a.Labels)
-			e.Persistence = persistenceDecision{Revision: p.active.Revision, Digest: p.active.Digest, AdmittedAt: now, Rules: rules, Unknown: p.broken || !p.verified && p.active.Revision > 0}
+			e.Persistence = persistenceDecision{Revision: p.active.Revision, Digest: p.active.Digest, AdmittedAt: now, Rules: rules, Unknown: p.broken || !p.verified}
 		}
 	}
 	e.Fingerprint = a.Fingerprint().String()
@@ -263,7 +265,8 @@ func (p *nativePersistence) begin(ctx context.Context, a *alert.Alert) (provider
 			var checkErr error
 			e.Silenced, e.Inhibited, checkErr = p.restrictions(ctx, a)
 			if checkErr != nil {
-				e.Persistence.Unknown = true
+				// A temporary restriction must not invalidate an immutable policy binding.
+				e.Silenced = true
 			}
 		}
 		if err = p.journal(e); err != nil {

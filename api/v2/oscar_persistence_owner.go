@@ -7,8 +7,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/prometheus/alertmanager/alert"
@@ -54,6 +56,7 @@ func (api *API) installPersistence() error {
 	if !ok || o == nil || string(api.persistenceKey) == o.client.token {
 		return errors.New("persistence requires a distinct managed owner")
 	}
+	p.compatible = api.conversionCallbackReady
 	p.restrictions = api.restrictions
 	p.current = api.alerts.Get
 	p.send = func(ctx context.Context, e persistenceEvent) error {
@@ -107,7 +110,7 @@ func (api *API) persistenceExpired(a *alert.Alert) {
 		ended := *a
 		ended.EndsAt = p.now()
 		if ended.ManagedMember.Episode != "" {
-			ended.ManagedMember.Generation = e.Generation + 1
+			ended.ManagedMember.Generation = e.ManagedGeneration
 		}
 		receipt, err := p.begin(ctx, &ended)
 		if err == nil {
@@ -212,16 +215,35 @@ func (api *API) recoverPersistence(ctx context.Context, term int64) error {
 			break
 		}
 	}
-	names, err := filepath.Glob(filepath.Join(p.dir, "persistence-*.json"))
+	if p.scan == nil {
+		dir, err := os.Open(p.dir)
+		if err != nil {
+			return err
+		}
+		p.scan = dir
+	}
+	names, err := p.scan.Readdirnames(100)
 	if err != nil {
+		p.closeScan()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
 		return err
 	}
-	for i, name := range names {
-		if i >= 100 {
-			p.debt.Store(true)
-			break
+	if len(names) < 100 {
+		p.closeScan()
+	} else {
+		p.debt.Store(true)
+	}
+	for _, file := range names {
+		if !strings.HasPrefix(file, "persistence-") || !strings.HasSuffix(file, ".json") {
+			continue
 		}
+		name := filepath.Join(p.dir, file)
 		data, err := os.ReadFile(name)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
 		if err != nil {
 			return err
 		}
@@ -286,6 +308,10 @@ func (api *API) restorePersistence(ctx context.Context, e persistenceEvent) erro
 	}
 	p.mu.Lock()
 	old := p.records[key]
+	if old.Incarnation == e.Incarnation && old.Generation > e.Generation && old.Operation == "unconfirmed" {
+		p.mu.Unlock()
+		return nil
+	}
 	if p.inflight[key] || old.Incarnation == e.Incarnation && old.Generation > e.Generation {
 		p.mu.Unlock()
 		return errUnverified
@@ -314,4 +340,11 @@ func (api *API) restorePersistence(ctx context.Context, e persistenceEvent) erro
 		}
 	}
 	return nil
+}
+
+func (p *nativePersistence) closeScan() {
+	if p.scan != nil {
+		_ = p.scan.Close()
+		p.scan = nil
+	}
 }

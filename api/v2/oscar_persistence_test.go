@@ -158,8 +158,10 @@ func TestPersistenceCutoverAC1(t *testing.T) {
 	require.NoError(t, p.publish(c, etag, set))
 	require.ErrorIs(t, p.publish(c, etag, set), errStale)
 	restored := newPersistence(dir)
+	restored.now = func() time.Time { return a.EndsAt.Add(time.Minute) }
 	require.NoError(t, restored.load())
 	require.False(t, restored.verified)
+	require.Contains(t, restored.records, identity(a))
 	require.Equal(t, int64(1), restored.active.Revision)
 	receipt, err = restored.begin(t.Context(), a)
 	require.NoError(t, err)
@@ -287,6 +289,10 @@ func TestPersistenceLiveHTTPAC1(t *testing.T) {
 	require.Equal(t, 200, request("POST", "validate", key, "", target))
 	require.Empty(t, p.active.Match(a.Labels))
 	prev := p.etag()
+	p.compatible = func() bool { return false }
+	require.Equal(t, 503, request("PUT", "rules", key, prev, target))
+	require.Empty(t, p.active.Rules)
+	p.compatible = api.conversionCallbackReady
 	require.Equal(t, 200, request("PUT", "rules", key, prev, target))
 	require.Equal(t, 412, request("PUT", "rules", key, prev, target))
 	require.Len(t, p.active.Match(a.Labels), 2)
@@ -341,4 +347,91 @@ func TestPersistenceOutageAC4(t *testing.T) {
 	require.NoError(t, receipt.Complete(unrelated))
 	_, unknown = api.persistenceControls(unrelated, *now)
 	require.False(t, unknown)
+}
+
+func TestPersistenceUnverifiedEmptyStartupAC4(t *testing.T) {
+	t.Parallel()
+	_, a, _, _ := persistenceFixture(t)
+	p := newPersistence(t.TempDir())
+	require.NoError(t, p.load())
+	e, err := p.prepare(a)
+	require.NoError(t, err)
+	require.True(t, e.Persistence.Unknown)
+	require.NotEmpty(t, e.ReceiptID)
+}
+
+func TestPersistencePreCutoverOverlapAC1(t *testing.T) {
+	t.Parallel()
+	api, a, _, _ := persistenceFixture(t)
+	p := api.persistence
+	set := p.active
+	p.active = &config.PersistenceSet{}
+	receipt, err := p.begin(t.Context(), a)
+	require.NoError(t, err)
+	require.NoError(t, receipt.Complete(a))
+	p.active = set
+	a.StartsAt = a.StartsAt.Add(time.Nanosecond)
+	_, err = p.prepare(a)
+	require.ErrorIs(t, err, errStale)
+}
+
+func TestPersistenceNewerJournalWinsAC4(t *testing.T) {
+	t.Parallel()
+	api, a, _, calls := persistenceFixture(t)
+	p := api.persistence
+	receipt, err := p.begin(t.Context(), a)
+	require.NoError(t, err)
+	require.NoError(t, receipt.Accept(a))
+	require.NoError(t, receipt.Complete(a))
+	older := (*calls)[1]
+	p.send = func(context.Context, persistenceEvent) error { return errUnverified }
+	receipt, err = p.begin(t.Context(), a)
+	require.NoError(t, err)
+	require.NoError(t, receipt.Accept(a))
+	require.Error(t, receipt.Complete(a))
+	require.NoError(t, api.restorePersistence(t.Context(), older))
+	require.Equal(t, int64(2), p.records[identity(a)].Generation)
+}
+
+func TestPersistenceMaintenanceIsTransientAC3(t *testing.T) {
+	t.Parallel()
+	api, a, now, _ := persistenceFixture(t)
+	p := api.persistence
+	p.current = func(model.Fingerprint) (*alert.Alert, error) { return a, nil }
+	muted := true
+	p.restrictions = func(context.Context, *alert.Alert) (bool, bool, error) {
+		if muted {
+			return false, false, errUnverified
+		}
+		return false, false, nil
+	}
+	receipt, err := p.begin(t.Context(), a)
+	require.NoError(t, err)
+	require.NoError(t, receipt.Accept(a))
+	require.NoError(t, receipt.Complete(a))
+	e := p.records[identity(a)]
+	require.False(t, e.Persistence.Unknown)
+	q := persistenceCheck{Fingerprint: e.Fingerprint, StartsAt: e.StartsAt, Source: e.Source, Generation: e.Generation, Incarnation: e.Incarnation, Term: e.Term, Revision: e.Persistence.Revision, Digest: e.Persistence.Digest}
+	*now = now.Add(time.Hour)
+	_, err = api.checkPersistence(t.Context(), q)
+	require.ErrorIs(t, err, errUnverified)
+	muted = false
+	result, err := api.checkPersistence(t.Context(), q)
+	require.NoError(t, err)
+	require.Equal(t, []string{"email", "ticket"}, result.Eligible)
+}
+
+func TestPersistenceManagedExpiryAC2(t *testing.T) {
+	t.Parallel()
+	api, a, _, calls := persistenceFixture(t)
+	api.logger = promslog.NewNopLogger()
+	a.ManagedMember = alert.ManagedMembership{Episode: "source", Generation: 5}
+	receipt, err := api.persistence.begin(t.Context(), a)
+	require.NoError(t, err)
+	require.NoError(t, receipt.Accept(a))
+	require.NoError(t, receipt.Complete(a))
+	api.persistenceExpired(a)
+	require.Len(t, *calls, 4)
+	require.True(t, (*calls)[3].Resolved)
+	require.Empty(t, api.persistence.records)
 }

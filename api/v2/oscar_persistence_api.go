@@ -43,9 +43,7 @@ func (p *nativePersistence) load() error {
 	p.active = &disk.Set
 	p.durable = disk.Set.Revision
 	for key, m := range disk.Misses {
-		if !m.EndsAt.After(p.now()) {
-			continue
-		}
+		// A rolling provider timeout can advance after cutover. Preserve the original miss.
 		e := persistenceEvent{Operation: "commit", Generation: m.Generation, StartsAt: m.StartsAt, Fingerprint: m.Fingerprint, Source: "direct"}
 		e.Alert.EndsAt = m.EndsAt
 		if key != m.Fingerprint {
@@ -63,6 +61,9 @@ func (p *nativePersistence) etag() string {
 
 func (p *nativePersistence) publish(c *config.Coordinator, etag string, set *config.PersistenceSet) error {
 	return c.PublishPersistence(p.dir, func(save func([]byte, func() error) error) error {
+		if p.compatible != nil && !p.compatible() {
+			return errUnverified
+		}
 		p.mu.RLock()
 		if etag != p.etag() || set.Revision < p.active.Revision || set.Revision == p.active.Revision && set.Digest != p.active.Digest {
 			p.mu.RUnlock()
@@ -108,7 +109,18 @@ func (p *nativePersistence) publish(c *config.Coordinator, etag string, set *con
 func (p *nativePersistence) status(ready bool) any {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	return map[string]any{"runtime_id": p.runtime, "revision": p.active.Revision, "digest": p.active.Digest, "etag": p.etag(), "verified": p.verified, "persisted_revision": p.durable, "durable": p.durable == p.active.Revision && !p.broken, "rules": p.active.Rules, "ready": ready && p.term > 0, "high_water": p.highWater, "limits": map[string]int{"max_rules": 500, "max_matchers": 20, "min_duration_seconds": 1, "max_duration_seconds": 7200}}
+	var oldest *time.Time
+	unknown := 0
+	for _, e := range p.records {
+		if e.ReceiptID == "" || e.Resolved || e.Term == p.term && p.term != 0 && !e.Persistence.Unknown {
+			continue
+		}
+		unknown++
+		if oldest == nil || e.Persistence.AdmittedAt.Before(*oldest) {
+			oldest = new(e.Persistence.AdmittedAt)
+		}
+	}
+	return map[string]any{"unknown_count": unknown, "oldest_unknown_at": oldest, "runtime_id": p.runtime, "revision": p.active.Revision, "digest": p.active.Digest, "etag": p.etag(), "verified": p.verified, "persisted_revision": p.durable, "durable": p.durable == p.active.Revision && !p.broken, "rules": p.active.Rules, "ready": ready && p.term > 0, "high_water": p.highWater, "limits": map[string]int{"max_rules": 500, "max_matchers": 20, "min_duration_seconds": 1, "max_duration_seconds": 7200}}
 }
 
 const persistencePrefix = "/api/v2/oscar/persistence/"
@@ -169,7 +181,9 @@ func (api *API) persistenceRoutes(next http.Handler, c *config.Coordinator, key 
 				results := make([]any, len(batch.Checks))
 				for i, q := range batch.Checks {
 					result, err := api.checkPersistence(r.Context(), q)
-					if err != nil {
+					if errors.Is(err, errStale) {
+						results[i] = map[string]bool{"stale": true}
+					} else if err != nil {
 						results[i] = map[string]bool{"unavailable": true}
 					} else {
 						results[i] = result

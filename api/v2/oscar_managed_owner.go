@@ -706,6 +706,9 @@ func (o *managedOwner) maintainEpisode(ctx context.Context, key string, restore 
 }
 
 func (o *managedOwner) maintain() {
+	if api := o.persistence.Load(); api != nil {
+		defer api.persistence.closeScan()
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {

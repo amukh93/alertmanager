@@ -50,3 +50,19 @@ func TestPersistenceRefusedMemberAC2(t *testing.T) {
 	require.Equal(t, []string{"1"}, accepted)
 	require.Equal(t, []string{"1", "cancel"}, committed)
 }
+
+func TestPersistenceExpiryOutsideLockAC2(t *testing.T) {
+	t.Parallel()
+	p := clearProvider(t, &clearCallback{})
+	expired := managedFixture(1, "problem")
+	expired.EndsAt = expired.StartsAt
+	called := false
+	p.SetPersistence(nil, func(*alert.Alert) {
+		require.True(t, p.mtx.TryLock())
+		p.mtx.Unlock()
+		called = true
+	})
+	require.NoError(t, p.Put(t.Context(), expired))
+	p.gc()
+	require.True(t, called)
+}
