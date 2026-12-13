@@ -1,0 +1,69 @@
+// Copyright The Prometheus Authors
+// Licensed under the Apache License, Version 2.0.
+
+package qualification
+
+import (
+	"encoding/json"
+
+	bolt "go.etcd.io/bbolt"
+)
+
+// Retire removes a terminal fence only after the trusted adapter has durably
+// rejected all future replays through this occurrence. Never infer this from age.
+func (s *Store) Retire(key Key, through uint64) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		r, err := s.load(tx, key)
+		if err != nil {
+			return err
+		}
+		if r.State == "" {
+			return nil
+		}
+		if r.Occurrence != through || r.State != Discarded && !(r.State == Immediate && r.Clear) {
+			return ErrConflict
+		}
+		return removeRecord(tx.Bucket(rows), key.bytes())
+	})
+}
+
+// RetireAudit requires an archived record and an expired command retry horizon.
+// Only a trusted retention worker can supply that acknowledgment.
+func (s *Store) RetireAudit(cmd Release) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		id, _ := json.Marshal([]string{cmd.Scope, cmd.Actor, cmd.Request})
+		b := tx.Bucket(audits)
+		raw := b.Get(id)
+		if raw == nil {
+			return nil
+		}
+		var stored Release
+		if err := read(raw, &stored); err != nil {
+			return err
+		}
+		if cmd != stored {
+			return ErrConflict
+		}
+		return removeRecord(b, id)
+	})
+}
+
+func removeRecord(b *bolt.Bucket, key []byte) error {
+	if b.Sequence() == 0 {
+		return ErrConflict
+	}
+	if err := b.Delete(key); err != nil {
+		return err
+	}
+	return b.SetSequence(b.Sequence() - 1)
+}
+
+// reserveRecord limits retained records independently of pending timers.
+// Each row can have at most two outbound commands and one active index key.
+func (s *Store) reserveRecord(b *bolt.Bucket) error {
+	if b.Sequence() >= uint64(s.limit)*4 {
+		return ErrCapacity
+	}
+	_, err := b.NextSequence()
+	return err
+}

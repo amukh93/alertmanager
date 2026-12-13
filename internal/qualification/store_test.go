@@ -35,6 +35,10 @@ func TestShortPulseAC2(t *testing.T) {
 	require.Empty(t, s.deliveries(t))
 	decision, err = s.Observe(e, policy(), now)
 	require.NoError(t, err)
+	require.Equal(t, Immediate, decision)
+	e.Occurrence++
+	decision, err = s.Observe(e, policy(), now)
+	require.NoError(t, err)
 	require.Equal(t, Pending, decision)
 	require.Equal(t, 10*time.Minute, s.rows(t)[0].Remaining(now.Add(5*time.Minute)))
 	e.Sequence++

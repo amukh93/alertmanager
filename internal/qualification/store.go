@@ -12,6 +12,7 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -37,6 +38,9 @@ var (
 	ErrConflict = errors.New("qualification conflict")
 	ErrCapacity = errors.New("qualification capacity reached")
 	ErrInvalid  = errors.New("invalid qualification input")
+	activeIndex = []byte("active-v2")
+	quarantine  = []byte("invalid-timers-v2")
+	counts      = []byte("wait-count-v2")
 	rows        = []byte("episodes-v1")
 	due         = []byte("deadlines-v1")
 	queue       = []byte("delivery-v1")
@@ -60,7 +64,9 @@ func (k Key) valid() bool {
 type Event struct {
 	Source Source
 	Key
-	Occurrence, Sequence        uint64
+	Occurrence, Sequence uint64
+	// ResolvedAt is authoritative source evidence for a replayed clear.
+	ResolvedAt                  time.Time
 	Clear, Continuous, Critical bool
 	ValidUntil                  time.Time
 	Payload                     []byte
@@ -85,6 +91,8 @@ type Row struct {
 	Epoch               string
 	Head, Tail          string
 	Hash                [32]byte
+	Watermark           uint64
+	WatermarkHash       [32]byte
 }
 
 // Remaining returns the bounded countdown at the supplied server time.
@@ -105,6 +113,8 @@ type Release struct {
 type Delivery struct {
 	Event
 	ID                     string
+	Rule                   string
+	Revision               int64
 	FirstSeen, QualifiedAt time.Time
 	Audit                  *Release
 }
@@ -114,6 +124,8 @@ type Store struct {
 	db          *bolt.DB
 	epoch, path string
 	limit       int
+	cursorMu    sync.Mutex
+	cursor      []byte
 }
 
 // Open requires explicit first-use initialization. Reopen never recreates lost state.
@@ -121,15 +133,23 @@ func Open(path string, create bool, limit int) (*Store, error) {
 	if limit <= 0 {
 		return nil, ErrInvalid
 	}
+	initialized := false
 	if create {
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 		if err != nil {
 			return nil, err
 		}
+		defer func() {
+			if !initialized {
+				_ = os.Remove(path)
+			}
+		}()
 		if err = f.Close(); err != nil {
 			return nil, err
 		}
-	} else if st, err := os.Stat(path); err != nil || st.Size() == 0 {
+	} else if st, err := os.Stat(path); err != nil {
+		return nil, err
+	} else if st.Size() == 0 {
 		return nil, ErrInvalid
 	}
 	db, err := bolt.Open(path, 0600, &bolt.Options{Timeout: time.Second})
@@ -137,7 +157,7 @@ func Open(path string, create bool, limit int) (*Store, error) {
 		return nil, err
 	}
 	err = db.Update(func(tx *bolt.Tx) error {
-		for _, name := range [][]byte{rows, due, queue, audits} {
+		for _, name := range [][]byte{rows, due, queue, audits, activeIndex, quarantine, counts} {
 			if create {
 				if _, e := tx.CreateBucket(name); e != nil {
 					return e
@@ -152,6 +172,7 @@ func Open(path string, create bool, limit int) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	initialized = true
 	return &Store{db: db, epoch: uuid.NewString(), path: path, limit: limit}, nil
 }
 
@@ -178,7 +199,7 @@ func read(raw []byte, v any) error {
 }
 func (r Row) timer() []byte {
 	when := r.Deadline
-	if r.ValidUntil.Before(when) {
+	if r.State == Verifying || r.ValidUntil.Before(when) {
 		when = r.ValidUntil
 	}
 	return append(binary.BigEndian.AppendUint64(nil, uint64(when.UnixNano())), r.Key.bytes()...)
@@ -199,40 +220,63 @@ func (s *Store) load(tx *bolt.Tx, k Key) (Row, error) {
 	return r, nil
 }
 func (s *Store) save(tx *bolt.Tx, old, r Row) error {
-	bucket := tx.Bucket(rows)
-	wasActive := old.State != "" && old.State != Discarded
-	if !wasActive && r.State != Discarded {
-		if _, err := bucket.NextSequence(); err != nil {
+	if old.State == "" {
+		if err := s.reserveRecord(tx.Bucket(rows)); err != nil {
 			return err
 		}
-	} else if wasActive && r.State == Discarded {
-		if bucket.Sequence() == 0 {
+	}
+	counter := tx.Bucket(counts)
+	if !waiting(old.State) && waiting(r.State) {
+		if counter.Sequence() >= uint64(s.limit) {
+			return ErrCapacity
+		}
+		if _, err := counter.NextSequence(); err != nil {
+			return err
+		}
+	} else if waiting(old.State) && !waiting(r.State) {
+		if counter.Sequence() == 0 {
 			return ErrConflict
 		}
-		if err := bucket.SetSequence(bucket.Sequence() - 1); err != nil {
+		if err := counter.SetSequence(counter.Sequence() - 1); err != nil {
 			return err
 		}
 	}
 	index := tx.Bucket(due)
-	if old.State == Pending || old.State == Verifying {
+	if waiting(old.State) {
 		if err := index.Delete(old.timer()); err != nil {
 			return err
 		}
+		if old.State == Verifying {
+			old.State = Pending
+			if err := index.Delete(old.timer()); err != nil {
+				return err
+			}
+		}
 	}
-	if r.State == Pending {
+	if waiting(r.State) {
 		if err := index.Put(r.timer(), []byte{1}); err != nil {
 			return err
 		}
 	}
-	if r.State == Discarded {
+	if r.State == Discarded || r.State == Immediate {
 		r.Payload = nil
 		r.Policy = Policy{}
 	}
+	a := tx.Bucket(activeIndex)
+	if waiting(r.State) || r.State == Qualified && !r.Clear {
+		if err := a.Put(r.Key.bytes(), []byte{1}); err != nil {
+			return err
+		}
+	} else if err := a.Delete(r.Key.bytes()); err != nil {
+		return err
+	}
 	return put(tx.Bucket(rows), r.Key.bytes(), r)
 }
+func waiting(state State) bool { return state == Pending || state == Verifying }
+
 func enqueue(tx *bolt.Tx, r *Row, now time.Time, audit *Release) error {
 	id := uuid.NewString()
-	d := Delivery{Event: r.Event, ID: id, FirstSeen: r.FirstSeen, QualifiedAt: now, Audit: audit}
+	d := Delivery{Event: r.Event, ID: id, Rule: r.Policy.Rule, Revision: r.Policy.Revision, FirstSeen: r.FirstSeen, QualifiedAt: now, Audit: audit}
 	if r.Head == "" {
 		r.Head = id
 	} else if r.Clear && r.Tail == "" {
@@ -265,7 +309,9 @@ func (s *Store) Observe(e Event, p Policy, now time.Time) (State, error) {
 	if !e.Key.valid() || e.Occurrence == 0 || e.Sequence == 0 || len(e.Payload) > 128<<10 || now.IsZero() {
 		return "", ErrInvalid
 	}
-	raw, err := json.Marshal(e)
+	content := e
+	content.Continuous = false
+	raw, err := json.Marshal(content)
 	if err != nil {
 		return "", err
 	}
@@ -281,36 +327,30 @@ func (s *Store) Observe(e Event, p Policy, now time.Time) (State, error) {
 			return ErrStale
 		}
 		if e.Occurrence > r.Occurrence {
-			if r.State != "" && r.State != Discarded {
+			if r.State != "" && r.State != Discarded && r.State != Verifying && r.State != Immediate {
 				return ErrConflict
 			}
-			if !p.Types.Allows(e.Source) || !p.CanConfirm || p.Seconds == 0 || e.Critical && p.CriticalSeconds == 0 {
-				result = Immediate
-				return nil
+			r, err = s.admit(e, p, now, hash)
+			if err != nil {
+				return err
 			}
-			if e.Clear {
-				return ErrStale
-			}
-			if p.Seconds < 1 || p.Seconds > 7200 || p.CriticalSeconds < 0 || p.CriticalSeconds > 7200 || !e.ValidUntil.After(now) {
-				return ErrInvalid
-			}
-			if tx.Bucket(rows).Sequence() >= uint64(s.limit) {
-				return ErrCapacity
-			}
-			seconds := p.Seconds
-			if e.Critical {
-				seconds = min(seconds, p.CriticalSeconds)
-			}
-			r = Row{Event: e, Policy: p, FirstSeen: now, Deadline: now.Add(time.Duration(seconds) * time.Second), Epoch: s.epoch, Hash: hash, State: Pending}
 		} else {
-			if e.Sequence < r.Sequence {
+			if e.Sequence < max(r.Sequence, r.Watermark) {
 				return ErrStale
 			}
-			if e.Sequence == r.Sequence {
-				if hash != r.Hash {
-					return ErrConflict
+			if e.Sequence == r.Watermark && hash != r.WatermarkHash {
+				return ErrConflict
+			}
+			if e.Sequence == r.Sequence && hash != r.Hash {
+				return ErrConflict
+			}
+			if r.State == Immediate {
+				result = Immediate
+				if e.Clear && !r.Clear {
+					r.Event = e
+					r.Hash = hash
+					return s.save(tx, old, r)
 				}
-				result = r.State
 				return nil
 			}
 			if r.State == Discarded || r.Clear {
@@ -320,18 +360,30 @@ func (s *Store) Observe(e Event, p Policy, now time.Time) (State, error) {
 				result = r.State
 				return nil
 			}
-			if now.Before(r.FirstSeen) {
-				return ErrInvalid
-			}
 			if r.State == Verifying {
+				if !now.Before(r.ValidUntil) {
+					return ErrStale
+				}
 				if !e.Continuous && !e.Clear {
+					r.Watermark = e.Sequence
+					r.WatermarkHash = hash
 					result = Verifying
-					r.Sequence = e.Sequence
-					r.Hash = hash
 					return s.save(tx, old, r)
 				}
 				if e.Clear {
-					r.State = Discarded
+					if e.Continuous && (e.ResolvedAt.IsZero() || e.ResolvedAt.Before(r.FirstSeen)) {
+						return ErrInvalid
+					}
+					if e.Continuous && e.ResolvedAt.After(r.Deadline) {
+						if e.ResolvedAt.After(now) {
+							return ErrInvalid
+						}
+						if err := enqueue(tx, &r, r.Deadline, nil); err != nil {
+							return err
+						}
+					} else {
+						r.State = Discarded
+					}
 				} else {
 					if !e.ValidUntil.After(now) {
 						return ErrStale
@@ -340,38 +392,17 @@ func (s *Store) Observe(e Event, p Policy, now time.Time) (State, error) {
 					r.State = Pending
 					r.Event = e
 				}
+				r.Watermark = 0
+				r.WatermarkHash = [32]byte{}
+			} else if e.Sequence == r.Sequence {
+				result = r.State
+				return nil
 			}
-			if err := advance(tx, &r, now, e.Clear); err != nil {
+			if now.Before(r.FirstSeen) && !e.Clear && r.State == Pending {
+				return ErrInvalid
+			}
+			if err := transition(tx, &r, e, hash, now); err != nil {
 				return err
-			}
-			r.Event = e
-			r.Hash = hash
-			switch r.State {
-			case Pending:
-				if e.Clear {
-					r.State = Discarded
-				} else {
-					if !e.ValidUntil.After(now) {
-						return ErrStale
-					}
-					if e.Critical {
-						deadline := r.FirstSeen.Add(time.Duration(r.Policy.CriticalSeconds) * time.Second)
-						if deadline.Before(r.Deadline) {
-							r.Deadline = deadline
-						}
-						if !r.Deadline.After(now) {
-							if err := enqueue(tx, &r, now, nil); err != nil {
-								return err
-							}
-						}
-					}
-				}
-			case Qualified, Accepted:
-				if e.Clear {
-					if err := enqueue(tx, &r, now, nil); err != nil {
-						return err
-					}
-				}
 			}
 		}
 		result = r.State
@@ -383,32 +414,99 @@ func (s *Store) Observe(e Event, p Policy, now time.Time) (State, error) {
 	return result, nil
 }
 
-// Advance processes a bounded batch of due transitions in deadline order.
+func (s *Store) admit(e Event, p Policy, now time.Time, hash [32]byte) (Row, error) {
+	r := Row{Event: e, FirstSeen: now, Epoch: s.epoch, Hash: hash, State: Immediate}
+	if !p.Types.Allows(e.Source) || !p.CanConfirm || p.Seconds == 0 || e.Critical && p.CriticalSeconds == 0 {
+		return r, nil
+	}
+	if e.Clear {
+		return Row{}, ErrStale
+	}
+	if p.Seconds < 1 || p.Seconds > 7200 || p.CriticalSeconds < 0 || p.CriticalSeconds > 7200 || !e.ValidUntil.After(now) || p.Revision <= 0 || len(p.Rule) == 0 || len(p.Rule) > 256 {
+		return Row{}, ErrInvalid
+	}
+	seconds := p.Seconds
+	if e.Critical {
+		seconds = min(seconds, p.CriticalSeconds)
+	}
+	r.Deadline = now.Add(time.Duration(seconds) * time.Second)
+	r.Policy = p
+	r.State = Pending
+	return r, nil
+}
+
+func transition(tx *bolt.Tx, r *Row, e Event, hash [32]byte, now time.Time) error {
+	if err := advance(tx, r, now, e.Clear); err != nil {
+		return err
+	}
+	r.Event = e
+	r.Hash = hash
+	switch r.State {
+	case Pending:
+		if e.Clear {
+			r.State = Discarded
+			return nil
+		}
+		if !e.ValidUntil.After(now) {
+			return ErrStale
+		}
+		if e.Critical {
+			deadline := r.FirstSeen.Add(time.Duration(r.Policy.CriticalSeconds) * time.Second)
+			if deadline.Before(r.Deadline) {
+				r.Deadline = deadline
+			}
+			if !r.Deadline.After(now) {
+				return enqueue(tx, r, now, nil)
+			}
+		}
+	case Qualified, Accepted:
+		if e.Clear {
+			return enqueue(tx, r, now, nil)
+		}
+	}
+	return nil
+}
+
+// Advance processes a bounded batch and reports quarantined entries after commit.
 func (s *Store) Advance(now time.Time) error {
-	return s.db.Update(func(tx *bolt.Tx) error {
+	var diagnostic error
+	err := s.db.Update(func(tx *bolt.Tx) error {
+		index := tx.Bucket(due)
 		for range 128 {
-			k, _ := tx.Bucket(due).Cursor().First()
-			if k == nil {
-				return nil
+			k, _ := index.Cursor().First()
+			if k == nil || len(k) >= 9 && binary.BigEndian.Uint64(k) > uint64(now.UnixNano()) {
+				break
 			}
-			if len(k) < 9 {
-				return ErrInvalid
-			}
-			if binary.BigEndian.Uint64(k) > uint64(now.UnixNano()) {
-				return nil
-			}
+			k = bytes.Clone(k)
 			var key Key
-			if err := json.Unmarshal(k[8:], &key); err != nil {
-				return err
+			var old Row
+			var err error
+			if len(k) < 9 || json.Unmarshal(k[8:], &key) != nil {
+				err = ErrInvalid
+			} else {
+				old, err = s.load(tx, key)
+				original := old
+				if original.State == Verifying {
+					original.State = Pending
+				}
+				if err == nil && (!waiting(old.State) || !bytes.Equal(old.timer(), k) && !bytes.Equal(original.timer(), k)) {
+					err = ErrConflict
+				}
 			}
-			old, err := s.load(tx, key)
 			if err != nil {
-				return err
-			}
-			if !bytes.Equal(old.timer(), k) {
-				return ErrConflict
+				diagnostic = err
+				if err := tx.Bucket(quarantine).Put(k, []byte(err.Error())); err != nil {
+					return err
+				}
+				if err := index.Delete(k); err != nil {
+					return err
+				}
+				continue
 			}
 			r := old
+			if r.State == Verifying && !now.Before(r.ValidUntil) {
+				r.State = Discarded
+			}
 			if err := advance(tx, &r, now, false); err != nil {
 				return err
 			}
@@ -418,6 +516,7 @@ func (s *Store) Advance(now time.Time) error {
 		}
 		return nil
 	})
+	return errors.Join(err, diagnostic)
 }
 
 // Release audits an operator decision atomically with the normal handoff.
@@ -449,6 +548,9 @@ func (s *Store) Release(cmd Release, now time.Time) error {
 		if err := enqueue(tx, &next, now, &cmd); err != nil {
 			return err
 		}
+		if err := s.reserveRecord(b); err != nil {
+			return err
+		}
 		if err := put(b, id, cmd); err != nil {
 			return err
 		}
@@ -460,34 +562,49 @@ func (s *Store) Release(cmd Release, now time.Time) error {
 func (s *Store) Active(scope string) ([]Row, error) {
 	var result []Row
 	err := s.db.View(func(tx *bolt.Tx) error {
-		return tx.Bucket(rows).ForEach(func(k, v []byte) error {
+		prefix, _ := json.Marshal(scope)
+		prefix = append(append([]byte(`{"Scope":`), prefix...), ',')
+		c := tx.Bucket(activeIndex).Cursor()
+		for k, _ := c.Seek(prefix); bytes.HasPrefix(k, prefix); k, _ = c.Next() {
 			var key Key
 			if err := json.Unmarshal(k, &key); err != nil {
 				return err
-			}
-			if key.Scope != scope {
-				return nil
 			}
 			r, err := s.load(tx, key)
 			if err != nil {
 				return err
 			}
-			if r.State == Pending || r.State == Verifying || r.State == Qualified && !r.Clear {
-				result = append(result, r)
+			if r.Scope != scope {
+				return ErrConflict
 			}
-			return nil
-		})
+			result = append(result, r)
+		}
+		return nil
 	})
 	return result, err
 }
 
-// Outbox returns pending deliveries. A queued clear follows its firing in the same batch.
+// Outbox rotates across resources and never returns a clear ahead of its firing.
 func (s *Store) Outbox(limit int) ([]Delivery, error) {
+	if limit <= 0 {
+		return nil, ErrInvalid
+	}
+	s.cursorMu.Lock()
+	defer s.cursorMu.Unlock()
 	var result []Delivery
+	var next []byte
 	err := s.db.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket(queue)
 		c := b.Cursor()
-		for k, v := c.First(); k != nil && len(result) < limit; k, v = c.Next() {
+		k, v := c.Seek(s.cursor)
+		if k != nil && bytes.Equal(k, s.cursor) {
+			k, v = c.Next()
+		}
+		if k == nil {
+			k, v = c.First()
+		}
+		start := bytes.Clone(k)
+		for k != nil {
 			var d Delivery
 			if err := read(v, &d); err != nil {
 				return err
@@ -496,21 +613,35 @@ func (s *Store) Outbox(limit int) ([]Delivery, error) {
 			if err != nil {
 				return err
 			}
-			if d.ID != r.Head {
-				continue
-			}
-			result = append(result, d)
-			if r.Tail != "" {
-				var clear Delivery
-				if err := read(b.Get([]byte(r.Tail)), &clear); err != nil {
-					return err
+			if d.ID == r.Head {
+				next = bytes.Clone(k)
+				result = append(result, d)
+				if r.Tail != "" && len(result) < limit {
+					var clear Delivery
+					if err := read(b.Get([]byte(r.Tail)), &clear); err != nil {
+						return err
+					}
+					result = append(result, clear)
 				}
-				result = append(result, clear)
+				if len(result) == limit {
+					break
+				}
+			}
+			k, v = c.Next()
+			if k == nil {
+				k, v = c.First()
+			}
+			if bytes.Equal(start, k) {
+				break
 			}
 		}
 		return nil
 	})
-	return result, err
+	if err != nil {
+		return nil, err
+	}
+	s.cursor = next
+	return result, nil
 }
 
 // Ack retires only the exact head command, preserving accepted routing through clear.
