@@ -41,7 +41,11 @@ func (s *Store) Run(ctx context.Context, accept Accept, diagnostics chan<- error
 		defer close(done)
 		everySecond(ctx, func() {
 			if err := s.Advance(time.Now()); err != nil {
-				report(ErrTimer)
+				if errors.Is(err, ErrMoreDue) {
+					report(ErrMoreDue)
+				} else {
+					report(ErrTimer)
+				}
 			}
 		})
 	}()
@@ -56,7 +60,7 @@ func (s *Store) Run(ctx context.Context, accept Accept, diagnostics chan<- error
 
 // Reset after completion so slow attempts cannot accumulate tick credits.
 func everySecond(ctx context.Context, fn func()) {
-	timer := time.NewTimer(0)
+	timer := time.NewTimer(time.Second)
 	defer timer.Stop()
 	for {
 		select {

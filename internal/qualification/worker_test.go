@@ -96,3 +96,19 @@ func TestWorkerIsolation(t *testing.T) {
 	}
 	require.Len(t, s.deliveries(t), 1)
 }
+
+func TestWorkerRestartRate(t *testing.T) {
+	t.Parallel()
+	s, e, n := fixture(t)
+	released(t, s, e, n)
+	for range 2 {
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		err := s.Run(ctx, func(context.Context, []Delivery) ([]string, error) {
+			t.Error("early delivery")
+			return nil, ErrDelivery
+		}, nil)
+		cancel()
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	}
+	require.Len(t, s.deliveries(t), 1)
+}

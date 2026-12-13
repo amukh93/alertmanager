@@ -145,7 +145,7 @@ type Store struct {
 	db     *bolt.DB
 	path   string
 	limit  int
-	mu     sync.Mutex
+	mu     sync.RWMutex
 	hot    map[Key]Row
 	closed bool
 
@@ -710,8 +710,8 @@ func (s *Store) Active(scope string) ([]Row, error) {
 // CaptureActive takes a synchronous provider snapshot at the same cut as
 // the scoped waits. The callback must not reenter the store or perform I/O.
 func (s *Store) CaptureActive(ctx context.Context, scope string, capture func()) ([]Row, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 
 	var diagnostic error
 	var result []Row
