@@ -25,6 +25,15 @@ func (s *Store) Retire(key Key, through uint64) error {
 		if r.Occurrence != through || r.State != Discarded && r.State != Unverified {
 			return ErrConflict
 		}
+		if r.State == Unverified {
+			b := tx.Bucket(counts)
+			if b.Sequence() == 0 {
+				return ErrConflict
+			}
+			if err := b.SetSequence(b.Sequence() - 1); err != nil {
+				return err
+			}
+		}
 		if err := tx.Bucket(activeIndex).Delete(key.bytes()); err != nil {
 			return err
 		}

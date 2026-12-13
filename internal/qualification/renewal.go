@@ -21,6 +21,7 @@ func (p *PriorOccurrence) Error() string { return "prior occurrence requires rec
 func (p *PriorOccurrence) Unwrap() error { return ErrConflict }
 
 type mark struct {
+	confirmed            time.Time
 	occurrence, sequence uint64
 	hash                 [32]byte
 }
@@ -50,6 +51,12 @@ func (s *Store) renew(e Event, hash [32]byte, now time.Time) (State, error) {
 	if e.Sequence == r.Sequence && r.Hash != hash || e.Sequence == r.Watermark && r.WatermarkHash != hash {
 		return "", ErrConflict
 	}
+	if e.Continuous && e.ConfirmedAt.Before(r.LastConfirmed) {
+		return "", ErrStale
+	}
+	if e.Continuous && e.ConfirmedAt.After(r.LastConfirmed) {
+		r.LastConfirmed = e.ConfirmedAt
+	}
 	switch r.State {
 	case Pending:
 		if now.Before(r.FirstSeen) || !now.Before(r.Deadline) || !now.Before(r.ValidUntil) || e.Critical && r.FirstSeen.Add(time.Duration(r.Policy.CriticalSeconds)*time.Second).Before(r.Deadline) {
@@ -62,9 +69,9 @@ func (s *Store) renew(e Event, hash [32]byte, now time.Time) (State, error) {
 		if e.Continuous {
 			return "", nil
 		}
-		s.marks[r.Key] = mark{e.Occurrence, e.Sequence, hash}
+		s.marks[r.Key] = mark{r.LastConfirmed, e.Occurrence, e.Sequence, hash}
 	case Qualified, Accepted:
-		s.marks[r.Key] = mark{e.Occurrence, e.Sequence, hash}
+		s.marks[r.Key] = mark{r.LastConfirmed, e.Occurrence, e.Sequence, hash}
 	default:
 		return "", nil
 	}

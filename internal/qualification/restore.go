@@ -56,7 +56,7 @@ func (s *Store) restore(now time.Time) error {
 // Its timer is independently quarantined by Advance if encountered.
 func quarantineActive(tx *bolt.Tx, key []byte) error {
 	index := tx.Bucket(activeIndex)
-	if waiting(State(index.Get(key))) {
+	if held(State(index.Get(key))) {
 		b := tx.Bucket(counts)
 		if b.Sequence() > 0 {
 			if err := b.SetSequence(b.Sequence() - 1); err != nil {

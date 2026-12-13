@@ -119,6 +119,11 @@ func TestGenerationAndCapacity(t *testing.T) {
 	_, err := s.Observe(e, policy(), n)
 	require.NoError(t, err)
 	r := restart(t, s, n)
+	old := e
+	old.Sequence++
+	old.Clear = true
+	_, err = r.Observe(old, Policy{Owner: Pending}, n.Add(30*time.Second))
+	require.NoError(t, err)
 	e.Occurrence++
 	state, err := r.Observe(e, policy(), n.Add(time.Minute))
 	require.NoError(t, err)

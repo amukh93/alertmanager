@@ -78,7 +78,8 @@ func TestAllRenewalsInMemory(t *testing.T) {
 	verify(Verifying, n.Add(90*time.Second))
 	e.Sequence++
 	e.Continuous = true
-	_, err = r.Observe(e, Policy{Owner: Pending}, n.Add(100*time.Second))
+	e.ConfirmedAt = n.Add(100 * time.Second)
+	_, err = r.Observe(e, Policy{Owner: Pending}, e.ConfirmedAt)
 	require.NoError(t, err)
 	require.NoError(t, r.Advance(n.Add(16*time.Minute)))
 	e = confirm(t, r, e, n.Add(16*time.Minute))
@@ -330,4 +331,104 @@ func TestContradictoryClear(t *testing.T) {
 		_, err = s.Observe(e, Policy{Owner: Pending}, n.Add(17*time.Minute))
 		require.ErrorIs(t, err, ErrConflict)
 	}
+}
+
+func TestRefireCannotOverwrite(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"backlog", "advanced", "restart"} {
+		s, e, n := fixture(t)
+		_, err := s.Observe(e, policy(), n)
+		require.NoError(t, err)
+		at := n.Add(17 * time.Minute)
+		if mode == "advanced" {
+			require.NoError(t, s.Advance(at))
+		}
+		if mode == "restart" {
+			s = restart(t, s, at)
+		}
+		next := e
+		next.Occurrence++
+		_, err = s.Observe(next, policy(), at)
+		var prior *PriorOccurrence
+		require.ErrorAs(t, err, &prior)
+		e.Sequence++
+		e.Clear = true
+		e.Continuous = true
+		e.ResolvedAt = n.Add(16 * time.Minute)
+		_, err = s.Observe(e, Policy{Owner: Pending}, at)
+		require.NoError(t, err)
+		require.Len(t, s.deliveries(t), 2)
+	}
+}
+
+func TestLatestProofAtClear(t *testing.T) {
+	t.Parallel()
+	for _, ack := range []bool{true, false} {
+		s, e, n := fixture(t)
+		_, err := s.Observe(e, policy(), n)
+		require.NoError(t, err)
+		e = confirm(t, s, e, n.Add(16*time.Minute))
+		if ack {
+			require.NoError(t, s.Ack(s.deliveries(t)[0].ID))
+		}
+		e.Sequence++
+		e.ConfirmedAt = n.Add(18 * time.Minute)
+		_, err = s.Observe(e, Policy{Owner: Pending}, e.ConfirmedAt)
+		require.NoError(t, err)
+		e.Sequence++
+		e.Clear = true
+		e.ConfirmedAt = time.Time{}
+		e.ResolvedAt = n.Add(17 * time.Minute)
+		_, err = s.Observe(e, Policy{Owner: Pending}, n.Add(19*time.Minute))
+		require.ErrorIs(t, err, ErrConflict)
+	}
+}
+
+func TestMalformedTimerCannotFence(t *testing.T) {
+	t.Parallel()
+	s, e, n := fixture(t)
+	_, err := s.Observe(e, policy(), n)
+	require.NoError(t, err)
+	malformed := append(make([]byte, 8), []byte(`{"Scope":1,"Scope":"site","Producer":"producer","Resource":"cpu"}`)...)
+	require.NoError(t, s.db.Update(func(tx *bolt.Tx) error { return tx.Bucket(due).Put(malformed, []byte{1}) }))
+	require.ErrorIs(t, s.Advance(n), ErrInvalid)
+	require.Len(t, s.rows(t), 1)
+}
+
+func TestEvidenceTimeValidation(t *testing.T) {
+	t.Parallel()
+	s, e, n := fixture(t)
+	_, err := s.Observe(e, policy(), n)
+	require.NoError(t, err)
+	e.Continuous = true
+	e.Sequence++
+	_, err = s.Observe(e, policy(), n)
+	require.ErrorIs(t, err, ErrInvalid)
+	e.ConfirmedAt = n.Add(time.Minute)
+	_, err = s.Observe(e, policy(), e.ConfirmedAt)
+	require.NoError(t, err)
+	e.Sequence++
+	e.ConfirmedAt = n
+	_, err = s.Observe(e, policy(), n.Add(2*time.Minute))
+	require.ErrorIs(t, err, ErrStale)
+	e.Clear = true
+	e.ResolvedAt = n
+	state, err := s.Observe(e, policy(), n.Add(2*time.Minute))
+	require.ErrorIs(t, err, ErrConflict)
+	require.Equal(t, Unverified, state)
+	require.Equal(t, Unverified, s.rows(t)[0].State)
+}
+
+func TestResolutionBeforeFirstReceipt(t *testing.T) {
+	t.Parallel()
+	s, e, n := fixture(t)
+	_, err := s.Observe(e, policy(), n)
+	require.NoError(t, err)
+	e.Clear = true
+	e.Sequence++
+	e.Continuous = true
+	e.ResolvedAt = n.Add(-time.Minute)
+	state, err := s.Observe(e, policy(), n.Add(time.Minute))
+	require.NoError(t, err)
+	require.Equal(t, Discarded, state)
 }

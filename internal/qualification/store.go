@@ -93,6 +93,7 @@ type Policy struct {
 
 // Row is the native projection for a single logical resource.
 type Row struct {
+	LastConfirmed time.Time
 	Event
 	Policy              Policy
 	State               State
@@ -241,6 +242,7 @@ func (s *Store) load(tx *bolt.Tx, k Key) (Row, error) {
 		if m, ok := s.marks[k]; ok && m.occurrence == r.Occurrence && m.sequence > r.Watermark {
 			r.Watermark = m.sequence
 			r.WatermarkHash = m.hash
+			r.LastConfirmed = m.confirmed
 		}
 		if h, ok := s.hot[k]; ok && h.Occurrence == r.Occurrence && r.State == Pending {
 			r = h
@@ -256,14 +258,14 @@ func (s *Store) save(tx *bolt.Tx, old, r Row) error {
 		}
 	}
 	counter := tx.Bucket(counts)
-	if !waiting(old.State) && waiting(r.State) {
+	if !held(old.State) && held(r.State) {
 		if counter.Sequence() >= uint64(s.limit) {
 			return ErrCapacity
 		}
 		if _, err := counter.NextSequence(); err != nil {
 			return err
 		}
-	} else if waiting(old.State) && !waiting(r.State) {
+	} else if held(old.State) && !held(r.State) {
 		if counter.Sequence() == 0 {
 			return ErrConflict
 		}
@@ -310,6 +312,7 @@ func (s *Store) save(tx *bolt.Tx, old, r Row) error {
 	})
 	return put(tx.Bucket(rows), r.Key.bytes(), r)
 }
+func held(state State) bool    { return waiting(state) || state == Unverified }
 func waiting(state State) bool { return state == Pending || state == Verifying }
 
 func enqueue(tx *bolt.Tx, r *Row, now time.Time, audit *Release) error {
@@ -331,7 +334,7 @@ func (s *Store) Observe(e Event, p Policy, now time.Time) (State, error) {
 	if p.Owner == Immediate || p.Owner == "" && (!p.Types.Allows(e.Source) || !p.CanConfirm || p.Seconds == 0 || e.Critical && p.CriticalSeconds == 0) {
 		return Immediate, nil
 	}
-	if e.ConfirmedAt.After(now) || (p.Owner != "" && p.Owner != Pending) || !e.Source.VerifiedScrape || e.Source.Type != "vmalert" || now.Year() < 1970 || now.Year() > 2200 || !e.Clear && (!e.ValidUntil.After(now) || e.ValidUntil.Sub(now) > 24*time.Hour) || !e.Key.valid() || e.Occurrence == 0 || e.Sequence == 0 || len(e.Payload) > 128<<10 {
+	if e.Continuous && !e.Clear && e.ConfirmedAt.IsZero() || e.ConfirmedAt.After(now) || (p.Owner != "" && p.Owner != Pending) || !e.Source.VerifiedScrape || e.Source.Type != "vmalert" || now.Year() < 1970 || now.Year() > 2200 || !e.Clear && (!e.ValidUntil.After(now) || e.ValidUntil.Sub(now) > 24*time.Hour) || !e.Key.valid() || e.Occurrence == 0 || e.Sequence == 0 || len(e.Payload) > 128<<10 {
 		return "", ErrInvalid
 	}
 	e.Payload = bytes.Clone(e.Payload)
@@ -351,6 +354,7 @@ func (s *Store) Observe(e Event, p Policy, now time.Time) (State, error) {
 		return state, err
 	}
 	var result State
+	var diagnostic error
 	err = s.db.Update(func(tx *bolt.Tx) error {
 		old, err := s.load(tx, e.Key)
 		if err != nil {
@@ -364,7 +368,7 @@ func (s *Store) Observe(e Event, p Policy, now time.Time) (State, error) {
 			if p.Owner == Pending {
 				return ErrStale
 			}
-			if r.State != "" && r.State != Discarded && r.State != Verifying && r.State != Unverified {
+			if r.State != "" && r.State != Discarded {
 				return &PriorOccurrence{r.Occurrence, r.State}
 			}
 			r, err = s.admit(e, p, now, hash)
@@ -389,6 +393,9 @@ func (s *Store) Observe(e Event, p Policy, now time.Time) (State, error) {
 				return nil
 			}
 			if r.State == Verifying || r.State == Unverified {
+				if !e.Clear && !e.Continuous {
+					return ErrInvalid
+				}
 				if e.Continuous && e.Sequence <= r.Sequence {
 					return ErrStale
 				}
@@ -407,7 +414,14 @@ func (s *Store) Observe(e Event, p Policy, now time.Time) (State, error) {
 				return ErrInvalid
 			}
 			if err := transition(tx, &r, e, hash, now); err != nil {
-				return err
+				if !errors.Is(err, ErrConflict) || !held(old.State) || !e.Clear {
+					return err
+				}
+				r = old
+				r.State = Unverified
+				r.Watermark = e.Sequence
+				r.WatermarkHash = hash
+				diagnostic = ErrConflict
 			}
 		}
 		result = r.State
@@ -416,7 +430,7 @@ func (s *Store) Observe(e Event, p Policy, now time.Time) (State, error) {
 	if err != nil {
 		return "", err
 	}
-	return result, nil
+	return result, diagnostic
 }
 
 func (s *Store) admit(e Event, p Policy, now time.Time, hash [32]byte) (Row, error) {
@@ -432,6 +446,9 @@ func (s *Store) admit(e Event, p Policy, now time.Time, hash [32]byte) (Row, err
 	if e.Critical {
 		seconds = min(seconds, p.CriticalSeconds)
 	}
+	if e.Continuous {
+		r.LastConfirmed = e.ConfirmedAt
+	}
 	r.Deadline = now.Add(time.Duration(seconds) * time.Second)
 	r.Policy = p
 	r.State = Pending
@@ -440,10 +457,10 @@ func (s *Store) admit(e Event, p Policy, now time.Time, hash [32]byte) (Row, err
 
 func transition(tx *bolt.Tx, r *Row, e Event, hash [32]byte, now time.Time) error {
 	if e.Clear {
-		if e.Continuous && (e.ResolvedAt.IsZero() || e.ResolvedAt.After(now) || e.ResolvedAt.Before(r.FirstSeen)) {
+		if e.Continuous && (e.ResolvedAt.IsZero() || e.ResolvedAt.After(now)) {
 			return ErrInvalid
 		}
-		if e.Continuous && !r.ConfirmedAt.IsZero() && !e.ResolvedAt.After(r.ConfirmedAt) {
+		if e.Continuous && !r.LastConfirmed.IsZero() && !e.ResolvedAt.After(r.LastConfirmed) {
 			return ErrConflict
 		}
 		if waiting(r.State) || r.State == Unverified {
@@ -468,6 +485,9 @@ func transition(tx *bolt.Tx, r *Row, e Event, hash [32]byte, now time.Time) erro
 			return enqueue(tx, r, now, nil)
 		}
 		return nil
+	}
+	if e.Continuous && e.ConfirmedAt.After(r.LastConfirmed) {
+		r.LastConfirmed = e.ConfirmedAt
 	}
 	if r.State == Pending && !e.Continuous && (!r.ValidUntil.After(now) || now.After(r.Deadline)) {
 		r.State = Unverified
@@ -524,7 +544,8 @@ func (s *Store) Advance(now time.Time) error {
 			var key Key
 			var old Row
 			var err error
-			if len(k) < 9 || json.Unmarshal(k[8:], &key) != nil {
+			validTimerKey := len(k) >= 9 && json.Unmarshal(k[8:], &key) == nil && key.valid() && bytes.Equal(k[8:], key.bytes())
+			if !validTimerKey {
 				err = ErrInvalid
 			} else {
 				old, err = s.load(tx, key)
@@ -538,13 +559,13 @@ func (s *Store) Advance(now time.Time) error {
 			}
 			if err != nil {
 				diagnostic = err
-				if key.valid() && (err != ErrConflict || old.Key != key || old.State == "") {
+				if validTimerKey && (!errors.Is(err, ErrConflict) || old.Key != key || old.State == "") {
 					if err := quarantineActive(tx, key.bytes()); err != nil {
 						return err
 					}
 					tx.OnCommit(func() { delete(s.hot, key); delete(s.marks, key) })
 				}
-				if old.Key == key && key.valid() && waiting(old.State) && err == ErrConflict {
+				if old.Key == key && key.valid() && waiting(old.State) && errors.Is(err, ErrConflict) {
 					suspect := old
 					suspect.State = Unverified
 					if err := s.save(tx, old, suspect); err != nil {
