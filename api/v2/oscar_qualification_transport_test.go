@@ -84,3 +84,32 @@ func TestQualificationTransport(t *testing.T) {
 		})
 	}
 }
+
+func TestQualificationConstructor(t *testing.T) {
+	path := t.TempDir() + "/dedicated"
+	for _, size := range []int{0, 31, 257} {
+		require.NoError(t, os.WriteFile(path, bytes.Repeat([]byte("x"), size), 0600))
+		_, err := NewQualificationAcceptor("http", "", path)
+		require.Error(t, err)
+	}
+	require.NoError(t, os.WriteFile(path, []byte(strings.Repeat("x", 32)+"\n"), 0600))
+	accept, err := NewQualificationAcceptor("http", "", path)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = accept(ctx, []q.Delivery{{ID: "fire"}})
+	require.ErrorIs(t, err, q.ErrDelivery)
+	client, err := newManagedClient("http", "", path)
+	require.NoError(t, err)
+	require.Equal(t, strings.Repeat("x", 32), client.token)
+	count := 0
+	client.http.Transport = ownerTransport(func(req *http.Request) (*http.Response, error) {
+		count++
+		require.Empty(t, req.Header.Values("Authorization"))
+		require.Equal(t, "alertmanager-middleware:9400", req.Host)
+		return &http.Response{StatusCode: 307, Header: http.Header{"Location": {"https://elsewhere.invalid/"}}, Body: http.NoBody}, nil
+	})
+	_, err = qualificationAcceptor(client.http, client.scheme, []byte(client.token))(t.Context(), []q.Delivery{{ID: "fire"}})
+	require.ErrorIs(t, err, q.ErrDelivery)
+	require.Equal(t, 1, count)
+}
