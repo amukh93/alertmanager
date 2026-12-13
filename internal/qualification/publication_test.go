@@ -162,3 +162,36 @@ func TestPublicationInvalid(t *testing.T) {
 		require.Error(t, err)
 	}
 }
+
+func TestPublicationRejectsChangedDiskState(t *testing.T) {
+	t.Parallel()
+	s, _, _ := fixture(t)
+	zero, err := s.InitializePublication(Binding{"s", "p", "g"})
+	require.NoError(t, err)
+	r := attachTest(t, s, zero, "true")
+	sel := scopeSelection()
+	// Raw aggregate limit, independent of the length of any one field.
+	rule := sel.Rules[0]
+	rule.Matchers = nil
+	for range 20 {
+		rule.Matchers = append(rule.Matchers, config.ManagedInhibitionMatcher{Label: "alertname", Operator: "=", Value: strings.Repeat("x", 1024)})
+	}
+	for range 55 {
+		rule.ID = uuid.NewString()
+		sel.Rules = append(sel.Rules, rule)
+	}
+	_, err = r.Apply(0, uuid.NewString(), sel)
+	require.ErrorIs(t, err, ErrCapacity)
+	// A valid checksum cannot authorize a noncanonical stored exclusion order.
+	_, rec, err := prepare(zero.Binding, 1, uuid.NewString(), scopeSelection())
+	require.NoError(t, err)
+	rec.Excluded[0], rec.Excluded[1] = rec.Excluded[1], rec.Excluded[0]
+	require.NoError(t, s.db.Update(func(tx *bolt.Tx) error { return put(tx.Bucket(publicationBucket), latest, rec) }))
+	_, err = s.InspectPublication()
+	require.ErrorIs(t, err, ErrInvalid)
+	// The transaction must fail on a changed predecessor, even with a writable database.
+	_, err = r.Apply(0, uuid.NewString(), scopeSelection())
+	require.ErrorIs(t, err, ErrConflict)
+	_, _, err = r.Status()
+	require.ErrorIs(t, err, ErrConflict)
+}
