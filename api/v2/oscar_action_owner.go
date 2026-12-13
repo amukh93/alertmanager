@@ -693,13 +693,26 @@ func (o *nativeActionOwner) nextUpdate(prev EpisodeProjection, e actionEvent) (e
 		if state == "resolved" {
 			return u, nil
 		}
-		return u, reconcile
+		if m != nil || u.ManagedOwner != nil || u.ManualOwner != nil {
+			return u, reconcile
+		}
+		// OSC-637: an identical ordinary re-send after a closure opens the next generation.
+		u.EpisodeRef.Generation++
+		u.EpisodeRef.VariantRevision = 1
+		u.LifecycleSeq = 0
 	} else {
 		severity = u.SourceSeverity
 	}
 	u.State, u.ManagedOwner, u.SourceSeverity = state, m, severity
 	u.LifecycleSeq++
 	return u, nil
+}
+
+// ordinaryReopen reports whether a firing copy of a closed ordinary episode's exact
+// variant opens its next generation (OSC-637). Managed and manual episodes stay held.
+func ordinaryReopen(p EpisodeProjection, a *alert.Alert) bool {
+	return p.State == "resolved" && p.ManagedOwner == nil && p.ManualOwner == nil &&
+		!a.ManagedReceiver && a.ManualEpisode == "" && !a.Resolved() && sameVariant(p.NativeVariant, variantOf(a))
 }
 
 func (o *nativeActionOwner) rememberTerminal(p EpisodeProjection) error {
@@ -715,7 +728,8 @@ func (o *nativeActionOwner) rememberTerminal(p EpisodeProjection) error {
 }
 
 // terminalCandidate uses membership only to select an indexed read. Exact lifecycle and managed
-// identity decide whether the result can be restored. A firing lookalike cannot reopen it.
+// identity decide whether the result can be restored. A firing lookalike reopens only an
+// ordinary episode (OSC-637).
 func (o *nativeActionOwner) terminalCandidate(ctx context.Context, a *alert.Alert) (*EpisodeProjection, error) {
 	v, owner := variantOf(a), a.ActionOwner()
 	bucket, bit := membershipBit(sourceKey(owner, v.Fingerprint))
@@ -747,7 +761,7 @@ func (o *nativeActionOwner) terminalCandidate(ctx context.Context, a *alert.Aler
 	k, err := o.projectionKey(p)
 	if err != nil || k != owner || a.ManualEpisode != "" && !sameResident(p, a) || !managedUUID.MatchString(p.ID) || p.State != "resolved" || !sameVariant(v, p.NativeVariant) ||
 		p.ManagedOwner != nil && p.ManagedOwner.Generation != a.ManagedMember.Generation ||
-		!a.Resolved() && !(a.ManagedReceiver && a.ManagedOperationKind == "clear") {
+		!a.Resolved() && !(a.ManagedReceiver && a.ManagedOperationKind == "clear") && !ordinaryReopen(p, a) {
 		return nil, reconcile
 	}
 	return &p, nil

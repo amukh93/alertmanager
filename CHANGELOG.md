@@ -1,3 +1,15 @@
+## Unreleased — An identical re-send after a closure opens the next generation (OSC-637)
+
+- Fixed: when an ordinary alert closed because no update arrived in time (the resolve timeout, or a sender's
+  `endsAt` that lapsed during an outage), its next identical re-send (same fingerprint and `startsAt`) was held
+  with `ACTION_RECONCILIATION_REQUIRED` for as long as it kept firing. It now opens the next generation of the
+  same episode and is delivered. Seen at POL-01 (Grafana's 4-hour re-send) and after a Grafana outage longer
+  than 4 rule intervals.
+- Unchanged: managed and manual episodes still hold. A takeover by another owner in the same window still holds;
+  use the manual recovery in the OSCAR 26.4.7 notes.
+- Requires OSCAR with OSC-637, which moves the terminal lookup to the new generation. Ship both together.
+  Rollback: the previous native image; re-sends are then held as before.
+
 ## Unreleased — Send the resolve for an alert that joined a group after its first notification (OSC-544)
 
 - Fixed: when a tracked alert joined a native group that had already notified, its delivery was not
