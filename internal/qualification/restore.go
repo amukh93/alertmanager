@@ -42,6 +42,13 @@ func (s *Store) restore(now time.Time) error {
 				next := r
 				next.State = Verifying
 				next.VerifyBy = now.Add(refreshWindow)
+				if !r.StartsAt.IsZero() {
+					// Recovery must not revive a wait that would already have expired
+					// had the timer worker run before shutdown.
+					if cutoff := r.Deadline.Add(refreshWindow); cutoff.Before(next.VerifyBy) {
+						next.VerifyBy = cutoff
+					}
+				}
 				if err := s.save(tx, r, next); err != nil {
 					return err
 				}

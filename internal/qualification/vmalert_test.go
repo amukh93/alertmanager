@@ -317,3 +317,41 @@ func TestVMExpiredBypass(t *testing.T) {
 		}
 	}
 }
+
+func TestVMDowntimePastExpiry(t *testing.T) {
+	t.Parallel()
+	for _, tick := range []bool{false, true} {
+		s, e, n := fixture(t)
+		a := VMAlert{StartsAt: n, EndsAt: n.Add(time.Minute)}
+		_, err := s.ObserveVMAlert(e.Key, vmSource, a, policy(), n)
+		require.NoError(t, err)
+		at := n.Add(18 * time.Minute)
+		r := restart(t, s, at)
+		if tick {
+			require.NoError(t, r.Advance(at))
+		}
+		a.EndsAt = at.Add(time.Minute)
+		state, err := r.ObserveVMAlert(e.Key, vmSource, a, Policy{}, at)
+		require.NoError(t, err)
+		require.Equal(t, Immediate, state)
+		require.Empty(t, r.rows(t))
+		require.Empty(t, r.deliveries(t))
+	}
+}
+
+func TestVMUnboundBypassAndLaterClear(t *testing.T) {
+	t.Parallel()
+	s, e, n := fixture(t)
+	a := VMAlert{StartsAt: n, EndsAt: n.Add(time.Minute)}
+	_, err := s.ObserveVMAlert(e.Key, vmSource, a, policy(), n)
+	require.NoError(t, err)
+	later := VMAlert{StartsAt: n.Add(time.Second), EndsAt: n.Add(2 * time.Second)}
+	_, err = s.ObserveVMAlert(e.Key, vmSource, later, Policy{}, n.Add(3*time.Second))
+	require.ErrorIs(t, err, ErrStale)
+	require.Equal(t, n, s.rows(t)[0].StartsAt)
+	require.NoError(t, s.Close())
+	e.Resource = "unbound"
+	state, err := s.ObserveVMAlert(e.Key, vmSource, a, Policy{}, n)
+	require.NoError(t, err)
+	require.Equal(t, Immediate, state)
+}
