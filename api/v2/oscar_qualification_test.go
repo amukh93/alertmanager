@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -98,6 +99,18 @@ func TestNativeQualificationPage(t *testing.T) {
 	require.NoError(t, err)
 	api.qualificationRead.store = s
 	check("verifying")
+	t.Run("paired backend", func(t *testing.T) {
+		python, script := os.Getenv("OSCAR_SCOPE_PYTHON"), os.Getenv("OSCAR_QUALIFICATION_SCRIPT")
+		if python == "" || script == "" {
+			t.Skip("requires explicit paired Python interpreter and test script")
+		}
+		server := httptest.NewServer(api.Handler)
+		defer server.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, python, script, server.URL, key).CombinedOutput()
+		require.NoError(t, err, string(out))
+	})
 	a.EndsAt = time.Now().Add(time.Hour)
 	observe(time.Now())
 	check("qualified")
