@@ -264,3 +264,21 @@ func TestPersistencePublicationRestagesOutsideGateAC1(t *testing.T) {
 	require.NoError(t, recovered.load())
 	require.Contains(t, recovered.records, identity(a))
 }
+
+func TestPersistenceResolvedMissGCDoesNotInvalidateSnapshotAC1(t *testing.T) {
+	t.Parallel()
+	api, a, now, _ := persistenceFixture(t)
+	p := api.persistence
+	p.active = &config.PersistenceSet{Rules: []config.PersistenceRule{}}
+	for range 2 {
+		r, err := p.begin(t.Context(), a)
+		require.NoError(t, err)
+		require.NoError(t, r.Complete(a))
+		a.EndsAt = *now
+	}
+	require.True(t, p.records[identity(a)].Resolved)
+	version := p.version
+	api.persistenceExpired(a)
+	require.Empty(t, p.records)
+	require.Equal(t, version, p.version)
+}

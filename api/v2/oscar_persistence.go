@@ -163,8 +163,10 @@ func (api *API) persistenceControls(a *alert.Alert, now time.Time) ([]persistenc
 	return pending, uncertain
 }
 
-var errUnverified = errors.New("persistence authority unavailable")
-var errStale = errors.New("stale persistence transition")
+var (
+	errUnverified = errors.New("persistence authority unavailable")
+	errStale      = errors.New("stale persistence transition")
+)
 
 // Existing firing identities never wait for publication IO. A new or
 // changed miss holds the reader gate until the provider confirms its outcome.
@@ -373,6 +375,7 @@ func (p *nativePersistence) receiptPath(e persistenceEvent) string {
 func (p *nativePersistence) begin(ctx context.Context, a *alert.Alert) (provider.PersistenceReceipt, error) {
 	return p.beginTransition(ctx, a, "")
 }
+
 func (p *nativePersistence) beginTransition(ctx context.Context, a *alert.Alert, expected string) (provider.PersistenceReceipt, error) {
 	key := identity(a)
 	e, held, err := p.prepareTransition(a, expected)
@@ -428,10 +431,7 @@ func (p *nativePersistence) beginTransition(ctx context.Context, a *alert.Alert,
 				if !stored.ResolvedAt(p.now()) && stored.ManagedOperationKind != "clear" {
 					return errStale
 				}
-				if err := p.retireMiss(key); err != nil {
-					return err
-				}
-				return nil
+				return p.retireMiss(key)
 			}
 		}
 	}

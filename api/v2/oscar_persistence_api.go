@@ -111,7 +111,7 @@ func (p *nativePersistence) load() error {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	for _, key := range strings.Fields(string(retired)) {
+	for key := range strings.FieldsSeq(string(retired)) {
 		delete(disk.Misses, key)
 	}
 	p.active = &disk.Set
@@ -344,7 +344,8 @@ func (p *nativePersistence) status(ready bool) any {
 			oldest = new(e.Persistence.AdmittedAt)
 		}
 	}
-	return map[string]any{"term": p.term,
+	return map[string]any{
+		"term":               p.term,
 		"unknown_count":      unknown,
 		"oldest_unknown_at":  oldest,
 		"runtime_id":         p.runtime,
@@ -357,10 +358,12 @@ func (p *nativePersistence) status(ready bool) any {
 		"rules":              p.active.Rules,
 		"ready":              ready && p.term > 0,
 		"high_water":         p.highWater,
-		"limits": map[string]int{"max_rules": 500,
+		"limits": map[string]int{
+			"max_rules":            500,
 			"max_matchers":         20,
 			"min_duration_seconds": 1,
-			"max_duration_seconds": 7200},
+			"max_duration_seconds": 7200,
+		},
 	}
 }
 
@@ -526,8 +529,9 @@ func (api *API) ValidatePersistenceConfig(cfg *config.Config) error {
 func (p *nativePersistence) retirementPath() string {
 	return filepath.Join(p.dir, "retired-"+p.snapshot+".log")
 }
+
 func (p *nativePersistence) retireMiss(key string) error {
-	f, err := os.OpenFile(p.retirementPath(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	f, err := os.OpenFile(p.retirementPath(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}

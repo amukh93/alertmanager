@@ -170,7 +170,9 @@ func (api *API) persistenceExpired(a *alert.Alert) {
 	delete(p.records, key)
 	if current.ReceiptID == "" {
 		delete(p.misses, key)
-		p.version++
+		if !current.Resolved {
+			p.version++
+		}
 	}
 	delete(p.verify, key)
 }

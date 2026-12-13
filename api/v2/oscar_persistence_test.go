@@ -267,6 +267,7 @@ func TestPersistenceOwnerCrashAC2AC4(t *testing.T) {
 }
 
 func TestPersistenceLiveHTTPAC1(t *testing.T) {
+	t.Parallel()
 	api, a, _, _ := persistenceFixture(t)
 	p := api.persistence
 	target := p.active
@@ -275,7 +276,7 @@ func TestPersistenceLiveHTTPAC1(t *testing.T) {
 	key := strings.Repeat("p", 48)
 	callback := []byte(strings.Repeat("c", 48))
 	file := filepath.Join(p.dir, "callback")
-	require.NoError(t, os.WriteFile(file, callback, 0600))
+	require.NoError(t, os.WriteFile(file, callback, 0o600))
 	client := managedTestClient(t, "http", "")
 	api.managedOwner = &managedOwner{client: client}
 	api.managedOwner.ready.Store(true)
@@ -288,6 +289,7 @@ func TestPersistenceLiveHTTPAC1(t *testing.T) {
 	c.Subscribe(func(*config.Config) error { return nil })
 	require.NoError(t, c.ApplyConfig(cfg))
 	handler := api.persistenceRoutes(http.NotFoundHandler(), c, []byte(key))
+	var retryAfter string
 	request := func(method, op, k, etag string, body any) int {
 		data, err := json.Marshal(body)
 		require.NoError(t, err)
@@ -296,6 +298,7 @@ func TestPersistenceLiveHTTPAC1(t *testing.T) {
 		r.Header.Set("If-Match", etag)
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)
+		retryAfter = w.Header().Get("Retry-After")
 		return w.Code
 	}
 	require.Equal(t, 403, request("GET", "status", "", "", nil))
@@ -316,6 +319,47 @@ func TestPersistenceLiveHTTPAC1(t *testing.T) {
 	require.Equal(t, 503, request("PUT", "rules", key, prev, target))
 	require.Empty(t, p.active.Rules)
 	p.compatible = api.conversionCallbackReady
+
+	// Each stage takes its timestamp under the snapshot read lock. Queue
+	// a real recovery writer there so both staging attempts are invalidated
+	// before the publisher can recheck membership.
+	clock := p.now
+	restored := make(chan error, 2)
+	attempts := 0
+	p.now = func() time.Time {
+		at := clock()
+		if attempts >= 2 {
+			return at
+		}
+		attempts++
+		member := alert.New(model.Alert{Labels: model.LabelSet{"alertname": model.LabelValue(fmt.Sprintf("restored-%d", attempts))}, StartsAt: a.StartsAt, EndsAt: a.EndsAt}, at, false)
+		event := persistenceEvent{
+			Operation: "commit", Term: 1, Source: "direct", Generation: 1,
+			Incarnation: fmt.Sprintf("%08d-0000-4000-8000-000000000001", attempts),
+			ReceiptID:   fmt.Sprintf("%08d-0000-4000-8000-000000000002", attempts),
+			Fingerprint: member.Fingerprint().String(), StartsAt: member.StartsAt, Alert: member.Alert,
+			Persistence: persistenceDecision{AdmittedAt: at, Unknown: true},
+		}
+		go func() { restored <- api.restorePersistence(t.Context(), event) }()
+		require.Eventually(t, func() bool {
+			if !p.mu.TryRLock() {
+				return true
+			}
+			p.mu.RUnlock()
+			return false
+		}, 5*time.Second, time.Millisecond)
+		return at
+	}
+	require.Equal(t, http.StatusServiceUnavailable, request("PUT", "rules", key, prev, target))
+	require.Equal(t, "1", retryAfter)
+	require.Equal(t, 2, attempts)
+	for range attempts {
+		require.NoError(t, <-restored)
+	}
+	p.now = clock
+	require.Equal(t, prev, p.etag())
+	require.Empty(t, p.active.Rules)
+	require.NoFileExists(t, filepath.Join(p.dir, "oscar-persistence.json"))
 	require.Equal(t, 200, request("PUT", "rules", key, prev, target))
 	require.Equal(t, 412, request("PUT", "rules", key, prev, target))
 	require.Len(t, p.active.Match(a.Labels), 2)
@@ -699,7 +743,7 @@ func TestPersistenceDurableBeforeActivationAC1(t *testing.T) {
 	cfg, err := config.Load("route:\n  receiver: good\nreceivers:\n- name: good\n")
 	require.NoError(t, err)
 	require.NoError(t, c.ApplyConfig(cfg))
-	require.NoError(t, os.Mkdir(filepath.Join(p.dir, "oscar-persistence.json"), 0700))
+	require.NoError(t, os.Mkdir(filepath.Join(p.dir, "oscar-persistence.json"), 0o700))
 	next := &config.PersistenceSet{Revision: 2, Rules: []config.PersistenceRule{}}
 	require.NoError(t, next.Compile())
 	require.Error(t, p.publish(c, p.etag(), next))
@@ -798,7 +842,7 @@ func TestPersistenceRenewPreviouslyUnknownMissAC1(t *testing.T) {
 	require.True(t, (*calls)[5].Resolved)
 	require.NoFileExists(t, p.extensionPath(verified))
 	orphan := p.extensionPath(verified)
-	require.NoError(t, os.WriteFile(orphan, []byte("torn"), 0600))
+	require.NoError(t, os.WriteFile(orphan, []byte("torn"), 0o600))
 	verified.Resolved = false
 	require.ErrorIs(t, p.restoreExtension(&verified), errUnverified)
 	require.NoError(t, p.pruneExtension(filepath.Base(orphan)))
@@ -854,9 +898,11 @@ func TestPersistenceHistoricalRevisionAC4(t *testing.T) {
 	replacement.term = 2
 	replacement.now = p.now
 	replacement.send = p.send
-	stale := persistenceEvent{Source: "direct", Fingerprint: a.Fingerprint().String(), StartsAt: a.StartsAt, Alert: a.Alert, Generation: 1, Term: 2,
+	stale := persistenceEvent{
+		Source: "direct", Fingerprint: a.Fingerprint().String(), StartsAt: a.StartsAt, Alert: a.Alert, Generation: 1, Term: 2,
 		Operation: "commit", Incarnation: "00000000-0000-4000-8000-000000000003", ReceiptID: "00000000-0000-4000-8000-000000000004",
-		Persistence: persistenceDecision{Revision: 0, Unknown: true, AdmittedAt: at}}
+		Persistence: persistenceDecision{Revision: 0, Unknown: true, AdmittedAt: at},
+	}
 	require.NoError(t, (&API{persistence: replacement}).restorePersistence(t.Context(), stale))
 	require.NoError(t, replacement.publish(c, replacement.etag(), replacement.active))
 	replacement.verifyBindings(t.Context())

@@ -105,7 +105,8 @@ func (r PersistenceRule) Applies(labels model.LabelSet, ignoreSeverity bool) boo
 			continue
 		}
 		v, ok := labels[model.LabelName(m.Label)]
-		if !ok || !r.compiled[i].Matches(string(v)) && !(m.Label == "severity" && m.Operator == "=" && strings.EqualFold(string(v), m.Value)) {
+		sameSeverity := m.Label == "severity" && m.Operator == "=" && strings.EqualFold(string(v), m.Value)
+		if !ok || !sameSeverity && !r.compiled[i].Matches(string(v)) {
 			return false
 		}
 	}

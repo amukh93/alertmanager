@@ -611,7 +611,7 @@ func TestScopedPageControlsBeforePagingAC5(t *testing.T) {
 	api.Handler = api.scopedPageRoutes(api.Handler, []byte(scopeTestKey))
 	api.persistence = newPersistence(t.TempDir())
 	now := time.Now().UTC()
-	for i := 0; i < 7; i++ {
+	for i := range 7 {
 		team := "allowed"
 		if i == 0 {
 			team = "outside"
