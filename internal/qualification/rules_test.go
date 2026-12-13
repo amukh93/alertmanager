@@ -39,3 +39,13 @@ func TestWholeRules(t *testing.T) {
 	require.NoError(t, rules.Publish(3, TypeSettings{}, []config.PersistenceRule{}))
 	require.Zero(t, rules.Select(source, labels, true).Seconds)
 }
+
+func TestSourceAloneCannotSelectEveryAlert(t *testing.T) {
+	t.Parallel()
+	var rules Rules
+	settings := TypeSettings{Included: []string{"vmalert"}}
+	rule := config.PersistenceRule{ID: "1777bf37-9333-4d2b-96fc-731c346470b5", Name: "scope", DurationSeconds: 60, Matchers: []config.ManagedInhibitionMatcher{{Label: "type", Operator: "=", Value: "vmalert"}}}
+	require.Error(t, rules.Publish(1, settings, []config.PersistenceRule{rule}))
+	rule.Matchers = append(rule.Matchers, config.ManagedInhibitionMatcher{Label: "alertname", Operator: "=", Value: "cpu"})
+	require.NoError(t, rules.Publish(1, settings, []config.PersistenceRule{rule}))
+}

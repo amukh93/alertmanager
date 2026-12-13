@@ -42,7 +42,7 @@ var (
 	ErrInvalid  = errors.New("invalid qualification input")
 	activeIndex = []byte("active-v2")
 	quarantine  = []byte("invalid-timers-v2")
-	counts      = []byte("wait-count-v2")
+	counts      = []byte("wait-count-v3")
 	rows        = []byte("episodes-v1")
 	due         = []byte("deadlines-v1")
 	queue       = []byte("delivery-v1")
@@ -278,12 +278,6 @@ func (s *Store) save(tx *bolt.Tx, old, r Row) error {
 		if err := index.Delete(old.timer()); err != nil {
 			return err
 		}
-		if old.State == Verifying {
-			old.State = Pending
-			if err := index.Delete(old.timer()); err != nil {
-				return err
-			}
-		}
 	}
 	if waiting(r.State) {
 		if err := index.Put(r.timer(), []byte{1}); err != nil {
@@ -330,6 +324,8 @@ func enqueue(tx *bolt.Tx, r *Row, now time.Time, audit *Release) error {
 }
 
 // Observe serializes source acceptance with expiry, qualification and operator release.
+// Unverified with ErrConflict means contradictory evidence was fenced durably.
+// Use a pinned Owner for all subsequent events. A new policy is for first admission only.
 func (s *Store) Observe(e Event, p Policy, now time.Time) (State, error) {
 	if p.Owner == Immediate || p.Owner == "" && (!p.Types.Allows(e.Source) || !p.CanConfirm || p.Seconds == 0 || e.Critical && p.CriticalSeconds == 0) {
 		return Immediate, nil
@@ -549,11 +545,7 @@ func (s *Store) Advance(now time.Time) error {
 				err = ErrInvalid
 			} else {
 				old, err = s.load(tx, key)
-				original := old
-				if original.State == Verifying {
-					original.State = Pending
-				}
-				if err == nil && (!waiting(old.State) || !bytes.Equal(old.timer(), k) && !bytes.Equal(original.timer(), k)) {
+				if err == nil && (!waiting(old.State) || !bytes.Equal(old.timer(), k)) {
 					err = ErrConflict
 				}
 			}
@@ -565,7 +557,7 @@ func (s *Store) Advance(now time.Time) error {
 					}
 					tx.OnCommit(func() { delete(s.hot, key); delete(s.marks, key) })
 				}
-				if old.Key == key && key.valid() && waiting(old.State) && errors.Is(err, ErrConflict) {
+				if old.Key == key && validTimerKey && waiting(old.State) && errors.Is(err, ErrConflict) && index.Get(old.timer()) == nil {
 					suspect := old
 					suspect.State = Unverified
 					if err := s.save(tx, old, suspect); err != nil {

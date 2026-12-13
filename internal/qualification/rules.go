@@ -61,10 +61,13 @@ func (r *Rules) Select(source Source, labels model.LabelSet, canConfirm bool) Po
 	}
 	critical := strings.EqualFold(string(labels["severity"]), "critical")
 	p := Policy{CanConfirm: true, Types: rev.types, Revision: rev.set.Revision}
+	var future model.LabelSet
 	for _, rule := range rev.set.Candidates(labels) {
 		if rule.CriticalConfirmed {
-			future := labels.Clone()
-			future["severity"] = "critical"
+			if future == nil {
+				future = labels.Clone()
+				future["severity"] = "critical"
+			}
 			if rule.Applies(future, false) {
 				p.CriticalSeconds = max(p.CriticalSeconds, rule.DurationSeconds)
 			}

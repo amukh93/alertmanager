@@ -75,6 +75,12 @@ func (s *PersistenceSet) compile(whole bool) error {
 			if m.Value == "" || len(m.Value) > 1024 || strings.HasPrefix(m.Label, "__") {
 				return errors.New("invalid persistence matcher")
 			}
+			if whole && m.Label == "type" {
+				if !r.compiled[j].Matches("vmalert") {
+					return errors.New("ineligible persistence source")
+				}
+				continue
+			}
 			if m.Label == "severity" {
 				critical = m.Operator == "=" && strings.EqualFold(m.Value, "critical")
 				continue

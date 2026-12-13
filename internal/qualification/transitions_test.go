@@ -432,3 +432,18 @@ func TestResolutionBeforeFirstReceipt(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, Discarded, state)
 }
+
+func TestStrayTimer(t *testing.T) {
+	t.Parallel()
+	s, e, n := fixture(t)
+	_, err := s.Observe(e, policy(), n)
+	require.NoError(t, err)
+	before := s.rows(t)[0]
+	stray := append(make([]byte, 8), e.Key.bytes()...)
+	require.NoError(t, s.db.Update(func(tx *bolt.Tx) error { return tx.Bucket(due).Put(stray, []byte{1}) }))
+	require.ErrorIs(t, s.Advance(n), ErrConflict)
+	after := s.rows(t)[0]
+	require.Equal(t, Pending, after.State)
+	require.Equal(t, before.Deadline, after.Deadline)
+	require.NoError(t, s.db.View(func(tx *bolt.Tx) error { require.NotNil(t, tx.Bucket(due).Get(before.timer())); return nil }))
+}
