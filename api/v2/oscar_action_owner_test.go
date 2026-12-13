@@ -2292,6 +2292,56 @@ func TestOscarSameStartRefireFromColdTerminal(t *testing.T) {
 	require.Len(t, updates, 1)
 }
 
+// OSC-637 AC-2 (publication): through ClassifyResident, with nothing resident, an identical firing re-send of a closed ordinary
+// episode is found through the terminal lookup and opens the next generation.
+func TestOscarSameStartRefireClassifiedFromColdTerminal(t *testing.T) {
+	start := time.Now().Add(-time.Hour)
+	resend := alert.New(model.Alert{Labels: model.LabelSet{"severity": "major"}, StartsAt: start, EndsAt: time.Now().Add(time.Hour)}, time.Now(), false)
+	journal := EpisodeProjection{ID: "11111111-1111-4111-8111-111111111111", episodeUpdate: episodeUpdate{
+		EpisodeRef:    EpisodeRef{AuthorityID: defaultActionAuthority, EpisodeID: "22222222-2222-4222-8222-222222222222", Generation: 1, VariantRevision: 1},
+		NativeVariant: variantOf(resend), LifecycleSeq: 2, ActiveSince: variantOf(resend).StartsAt, State: "resolved", SourceSeverity: "major",
+	}}
+	var updates []episodeUpdate
+	o := newNativeActionOwner(defaultActionAuthority, actionRPCFunc(func(_ context.Context, cmd string, p map[string]any, out any) error {
+		if cmd == "recover" {
+			switch p["projection"] {
+			case "terminal":
+				rows := []EpisodeProjection{}
+				if journal.State == "resolved" {
+					rows = append(rows, journal)
+				}
+				*out.(*[]EpisodeProjection) = rows
+			case "source":
+				rows := []EpisodeProjection{}
+				if journal.State == "firing" {
+					rows = append(rows, journal)
+				}
+				*out.(*[]EpisodeProjection) = rows
+			default:
+				reply := journal
+				*out.(**EpisodeProjection) = &reply
+			}
+			return nil
+		}
+		require.Equal(t, "project-episode", cmd)
+		u := p["update"].(episodeUpdate)
+		updates = append(updates, u)
+		journal = EpisodeProjection{ID: "33333333-3333-4333-8333-333333333333", episodeUpdate: u}
+		*out.(*EpisodeProjection) = journal
+		return nil
+	}), testActionDispatch{})
+	o.lease = actionLease{Epoch: 1, ExpiresAt: time.Now().Add(time.Minute)}
+	o.recovered = true
+	require.NoError(t, o.rememberTerminal(journal))
+	o.readSource = func(_, _ string, f func(*alert.Alert)) { f(resend) } // the provider holds the re-send
+	p, err := o.ClassifyResident(t.Context(), 1, resend)
+	require.NoError(t, err)
+	require.Equal(t, "firing", p.State)
+	require.Equal(t, uint64(2), p.EpisodeRef.Generation)
+	require.Equal(t, "22222222-2222-4222-8222-222222222222", p.EpisodeRef.EpisodeID)
+	require.Len(t, updates, 1)
+}
+
 // OSC-637 AC-5: only a firing copy of a closed ordinary episode's exact variant reopens it.
 func TestOscarOrdinaryReopenGuard(t *testing.T) {
 	start := time.Now().Add(-time.Hour)
@@ -2313,4 +2363,60 @@ func TestOscarOrdinaryReopenGuard(t *testing.T) {
 	ended := *a
 	ended.EndsAt = time.Now().Add(-time.Minute)
 	require.False(t, ordinaryReopen(closed, &ended))
+}
+
+// OSC-637 AC-1 (resident): the closed episode stays resident in its slot and the
+// identical re-send goes through ClassifyResident, not the cold terminal lookup.
+func TestOscarSameStartRefireWhileResident(t *testing.T) {
+	start := time.Now().Add(-time.Hour)
+	source := alert.New(model.Alert{Labels: model.LabelSet{"severity": "major"}, StartsAt: start, EndsAt: time.Now().Add(time.Hour)}, time.Now(), false)
+	var updates []episodeUpdate
+	var terminalReads int
+	var journal EpisodeProjection
+	o := newNativeActionOwner(defaultActionAuthority, actionRPCFunc(func(_ context.Context, cmd string, p map[string]any, out any) error {
+		if cmd == "recover" {
+			if p["projection"] == "terminal" {
+				terminalReads++
+			}
+			switch p["projection"] {
+			case "episode":
+				reply := journal
+				*out.(**EpisodeProjection) = &reply
+			default:
+				rows := []EpisodeProjection{}
+				if journal.State == "resolved" && p["projection"] == "terminal" || journal.State == "firing" && p["projection"] == "source" {
+					rows = append(rows, journal)
+				}
+				*out.(*[]EpisodeProjection) = rows
+			}
+			return nil
+		}
+		u := p["update"].(episodeUpdate)
+		updates = append(updates, u)
+		journal = EpisodeProjection{ID: "11111111-1111-4111-8111-111111111111", episodeUpdate: u}
+		*out.(*EpisodeProjection) = journal
+		return nil
+	}), testActionDispatch{})
+	o.lease = actionLease{Epoch: 1, ExpiresAt: time.Now().Add(time.Minute)}
+	o.recovered = true
+	o.observe("", source, false)
+	_, err := o.Project(t.Context(), source)
+	require.NoError(t, err)
+	expired := *source
+	expired.EndsAt = time.Now().Add(-time.Second)
+	o.observe("", &expired, false)
+	p, err := o.Project(t.Context(), &expired)
+	require.NoError(t, err)
+	require.Equal(t, "resolved", p.State)
+	key := sourceKey("", source.Fingerprint().String())
+	require.NotNil(t, o.slot(key, false), "the closed episode must stay resident")
+	reads := terminalReads
+
+	resend := alert.New(model.Alert{Labels: model.LabelSet{"severity": "major"}, StartsAt: start, EndsAt: time.Now().Add(time.Hour)}, time.Now(), false)
+	o.observe("", resend, false)
+	p, err = o.Project(t.Context(), resend)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), p.EpisodeRef.Generation)
+	require.Equal(t, "firing", p.State)
+	require.Equal(t, reads, terminalReads, "a resident reopen needs no terminal read")
 }

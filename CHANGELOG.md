@@ -7,6 +7,9 @@
   than 4 rule intervals.
 - Unchanged: managed and manual episodes still hold. A takeover by another owner in the same window still holds;
   use the manual recovery in the OSCAR 26.4.7 notes.
+- Known limits: a late explicit clear for the same fingerprint and `startsAt` closes the new generation, because it
+  names the same alert. Rebuilding the terminal index (only after schema drift) restores the old generation's lookup
+  key, and the next same-start re-send is then held as before.
 - Requires OSCAR with OSC-637, which moves the terminal lookup to the new generation. Ship both together.
   Rollback: the previous native image; re-sends are then held as before.
 
