@@ -34,7 +34,7 @@ func (s *Store) restore(now time.Time) error {
 					continue
 				}
 				if r.vmBound() {
-					s.vmBound.Store(r.Key, struct{}{})
+					s.vmBound.Store(r.Key, r.vmHint())
 				}
 				if r.State != Pending && (r.State != Verifying || r.StartsAt.IsZero()) {
 					continue

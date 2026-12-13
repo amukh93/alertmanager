@@ -96,6 +96,7 @@ type Policy struct {
 
 // Row is the native projection for a single logical resource.
 type Row struct {
+	Expired       bool // Only timer expiry permits a same-start retry.
 	LastConfirmed time.Time
 	Event
 	Policy              Policy
@@ -304,7 +305,7 @@ func (s *Store) save(tx *bolt.Tx, old, r Row) error {
 		delete(s.marks, r.Key)
 		if !r.StartsAt.IsZero() {
 			if r.vmBound() {
-				s.vmBound.Store(r.Key, struct{}{})
+				s.vmBound.Store(r.Key, r.vmHint())
 			} else {
 				s.vmBound.Delete(r.Key)
 			}
@@ -372,6 +373,21 @@ func (s *Store) Observe(e Event, p Policy, now time.Time) (State, error) {
 			if err := s.observeVM(tx, &r, e, p, now, hash); err != nil {
 				if errors.Is(err, errBypassVM) {
 					result = Immediate
+					if e.Occurrence == old.Occurrence {
+						// An expired wait has transferred to ordinary ownership.
+						if held(old.State) {
+							expired := old
+							expired.State = Discarded
+							if err := s.save(tx, old, expired); err != nil {
+								return err
+							}
+						}
+						if err := tx.Bucket(activeIndex).Delete(old.Key.bytes()); err != nil {
+							return err
+						}
+						tx.OnCommit(func() { s.vmBound.Delete(old.Key) })
+						return removeRecord(tx.Bucket(rows), old.Key.bytes())
+					}
 					if !held(old.State) {
 						return nil
 					}
@@ -614,10 +630,8 @@ func (s *Store) Advance(now time.Time) error {
 			if r.State == Verifying && !now.Before(r.VerifyBy) {
 				if !r.StartsAt.IsZero() {
 					r.State = Discarded
+					r.Expired = true
 					if err := s.save(tx, old, r); err != nil {
-						return err
-					}
-					if err := removeRecord(tx.Bucket(rows), r.Key.bytes()); err != nil {
 						return err
 					}
 					continue
@@ -708,7 +722,7 @@ func (s *Store) Active(scope string) ([]Row, error) {
 				diagnostic = ErrConflict
 				continue
 			}
-			if r.State != Accepted && !r.Clear {
+			if r.State != Accepted && r.State != Discarded && !r.Clear {
 				result = append(result, r)
 			}
 		}

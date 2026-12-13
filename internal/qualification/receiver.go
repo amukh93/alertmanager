@@ -1,0 +1,172 @@
+// Copyright The Prometheus Authors
+// Licensed under the Apache License, Version 2.0.
+
+package qualification
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/prometheus/alertmanager/config"
+	"github.com/prometheus/common/model"
+)
+
+// Submit receives ordinary alerts and accepted live renewals only. It must
+// preserve per-resource ordering and tolerate retries after partial success.
+type Submit func(context.Context, model.Alert) error
+
+// Receiver belongs to one dedicated direct VMAlert scrape notifier. Mount
+// only on its private TLS route with a unique random producer credential.
+type Receiver struct {
+	store                  *Store
+	scope, producer, group string
+	credential             [32]byte
+	submit                 Submit
+	now                    func() time.Time
+
+	mu       sync.Mutex
+	rules    Rules
+	since    time.Time
+	ordinary map[Key]ordinaryStart
+}
+
+type ordinaryStart struct {
+	start   time.Time
+	cleared bool
+}
+
+func NewReceiver(store *Store, scope, producer, group, token string, submit Submit) (*Receiver, error) {
+	if store == nil || submit == nil || !(Key{scope, producer, group}).valid() || len(token) < 32 || strings.ContainsAny(token, " \t\r\n") {
+		return nil, ErrInvalid
+	}
+	return &Receiver{store: store, scope: scope, producer: producer, group: group, credential: sha256.Sum256([]byte("Bearer " + token)), submit: submit, now: time.Now, ordinary: make(map[Key]ordinaryStart)}, nil
+}
+
+func (r *Receiver) Publish(revision int64, settings TypeSettings, rules []config.PersistenceRule) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.rules.Publish(revision, settings, rules); err != nil {
+		return err
+	}
+	r.since = r.now()
+	return nil
+}
+
+type sample struct {
+	alert model.Alert
+	key   Key
+	vm    VMAlert
+}
+
+func (r *Receiver) decode(body io.Reader, now time.Time) ([]sample, error) {
+	raw, err := io.ReadAll(io.LimitReader(body, (4<<20)+1))
+	if err != nil || len(raw) > 4<<20 {
+		return nil, ErrInvalid
+	}
+	var alerts []model.Alert
+	if json.Unmarshal(raw, &alerts) != nil || len(alerts) == 0 || len(alerts) > 512 {
+		return nil, ErrInvalid
+	}
+	batch := make([]sample, 0, len(alerts))
+	seen := make(map[Key]bool)
+	for _, a := range alerts {
+		if a.Validate() != nil || a.Labels["alertname"] == "" || string(a.Labels["alertgroup"]) != r.group || a.Labels["type"] != "vmalert" || a.StartsAt.Unix() <= 0 || a.StartsAt.After(now) || a.EndsAt.IsZero() || a.EndsAt.After(now.Add(24*time.Hour)) {
+			return nil, ErrInvalid
+		}
+		if a.EndsAt.After(now) && a.EndsAt.Sub(now) < 30*time.Second {
+			return nil, ErrStale
+		}
+		labels := a.Labels.Clone()
+		delete(labels, "severity")
+		data, err := json.Marshal(labels)
+		if err != nil {
+			return nil, err
+		}
+		hash := sha256.Sum256(data)
+		key := Key{r.scope, r.producer, hex.EncodeToString(hash[:])}
+		if seen[key] {
+			return nil, ErrInvalid
+		}
+		seen[key] = true
+		payload, err := json.Marshal(a)
+		if err != nil || len(payload) > 128<<10 {
+			return nil, ErrInvalid
+		}
+		batch = append(batch, sample{a, key, VMAlert{a.StartsAt, a.EndsAt, payload, strings.EqualFold(string(a.Labels["severity"]), "critical")}})
+	}
+	return batch, nil
+}
+
+func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	now := r.now()
+	auth := sha256.Sum256([]byte(req.Header.Get("Authorization")))
+	if req.TLS == nil || len(req.Header.Values("Authorization")) != 1 || subtle.ConstantTimeCompare(auth[:], r.credential[:]) != 1 {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	if req.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	batch, err := r.decode(req.Body, now)
+	if errors.Is(err, ErrStale) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	status := http.StatusOK
+	for _, item := range batch {
+		if err := r.receive(req.Context(), item, now); err != nil {
+			status = http.StatusServiceUnavailable
+		}
+	}
+	w.WriteHeader(status)
+}
+
+func (r *Receiver) receive(ctx context.Context, item sample, now time.Time) error {
+	source := Source{Type: "vmalert", VerifiedScrape: true}
+	a := item.vm
+	old, known := r.ordinary[item.key]
+	if known && (a.StartsAt.Before(old.start) || a.StartsAt.Equal(old.start) && old.cleared && a.EndsAt.After(now)) {
+		return nil
+	}
+	var p Policy
+	if a.StartsAt.After(r.since) && (!known || a.StartsAt.After(old.start)) {
+		p = r.rules.Select(source, item.alert.Labels)
+	}
+	state, err := r.store.ObserveVMAlert(item.key, source, a, p, now)
+	if errors.Is(err, ErrStale) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	switch state {
+	case Immediate:
+		if !known && len(r.ordinary) >= r.store.limit {
+			clear(r.ordinary)
+			r.since = r.now()
+		}
+		r.ordinary[item.key] = ordinaryStart{a.StartsAt, !a.EndsAt.After(now)}
+		return r.submit(ctx, item.alert)
+	case Accepted:
+		if a.EndsAt.After(now) {
+			return r.submit(ctx, item.alert)
+		}
+	}
+	return nil
+}

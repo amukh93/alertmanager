@@ -34,7 +34,8 @@ func (s *Store) ObserveVMAlert(key Key, source Source, a VMAlert, p Policy, now 
 	if p.Owner == Immediate || p.Owner == "" && (!p.Types.Allows(source) || p.Seconds == 0 || a.Critical && p.CriticalSeconds == 0) {
 		// A missing binding bypasses even if the database is unavailable. A hit
 		// is only a hint. Recheck ownership under the transaction lock.
-		if _, ok := s.vmBound.Load(key); !ok {
+		value, ok := s.vmBound.Load(key)
+		if !ok || a.StartsAt.After(value.(time.Time)) && !value.(time.Time).IsZero() {
 			return Immediate, nil
 		}
 		p = Policy{Owner: Pending, bypassVM: true}
@@ -52,8 +53,17 @@ func (s *Store) ObserveVMAlert(key Key, source Source, a VMAlert, p Policy, now 
 	return s.Observe(e, p, now)
 }
 
+// A zero hint means active. Terminal hints protect only their own and older
+// occurrences, keeping newer ordinary events off the database path.
+func (r Row) vmHint() time.Time {
+	if r.State == Discarded {
+		return r.StartsAt
+	}
+	return time.Time{}
+}
+
 func (r Row) vmBound() bool {
-	return !r.StartsAt.IsZero() && (held(r.State) || r.State == Qualified || r.State == Accepted)
+	return !r.StartsAt.IsZero() && (held(r.State) || r.State == Discarded || r.State == Qualified || r.State == Accepted)
 }
 
 // observeVM runs inside the same transaction as delivery. Only a fresh,
@@ -84,6 +94,22 @@ func (s *Store) observeVM(tx *bolt.Tx, r *Row, e Event, p Policy, now time.Time,
 				}
 			}
 			return prior
+		}
+		if p.bypassVM {
+			return errBypassVM
+		}
+		next, err := s.admit(e, p, now, hash)
+		if err != nil {
+			return err
+		}
+		*r = next
+		return nil
+	}
+	if r.State == Discarded && r.Expired {
+		if e.Clear {
+			r.Expired = false
+			r.Clear = true
+			return nil
 		}
 		if p.bypassVM {
 			return errBypassVM

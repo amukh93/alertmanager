@@ -1,0 +1,130 @@
+// Copyright The Prometheus Authors
+// Licensed under the Apache License, Version 2.0.
+
+package qualification
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/prometheus/alertmanager/config"
+	"github.com/prometheus/common/model"
+	"github.com/stretchr/testify/require"
+)
+
+func TestReceiver(t *testing.T) {
+	t.Parallel()
+	s, _, n := fixture(t)
+	now := n
+	token := strings.Repeat("a", 32)
+	var sent []model.Alert
+	var fail bool
+	build := func(db *Store) *Receiver {
+		r, err := NewReceiver(db, "site", "producer", "infra", token, func(_ context.Context, a model.Alert) error {
+			if fail {
+				return ErrCapacity
+			}
+			sent = append(sent, a)
+			return nil
+		})
+		require.NoError(t, err)
+		r.now = func() time.Time { return now }
+		return r
+	}
+	r := build(s)
+	rules := []config.PersistenceRule{{ID: "1777bf37-9333-4d2b-96fc-731c346470b5", Name: "cpu", DurationSeconds: 60, Matchers: []config.ManagedInhibitionMatcher{{Label: "alertname", Operator: "=", Value: "cpu"}}}}
+	settings := TypeSettings{Included: []string{"vmalert"}}
+	require.NoError(t, r.Publish(1, settings, rules))
+	post := func(auth string, batch ...model.Alert) int {
+		raw, err := json.Marshal(batch)
+		require.NoError(t, err)
+		req := httptest.NewRequest("POST", "https://receiver/api/v2/alerts", bytes.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer "+auth)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		return w.Code
+	}
+	now = n.Add(time.Second)
+	sample := func(instance string) model.Alert {
+		return model.Alert{Labels: model.LabelSet{"type": "vmalert", "alertname": "cpu", "alertgroup": "infra", "instance": model.LabelValue(instance)}, StartsAt: now, EndsAt: now.Add(5 * time.Minute)}
+	}
+	a, b := sample("a"), sample("b")
+	require.Equal(t, 401, post("bad", a))
+	b.Labels["alertgroup"] = "other"
+	require.Equal(t, 400, post(token, a, b))
+	b.Labels["alertgroup"] = "infra"
+	require.Empty(t, s.rows(t))
+	b.Labels["severity"] = "critical"
+	fail = true
+	require.Equal(t, 503, post(token, a, b))
+	fail = false
+	now = now.Add(61 * time.Second)
+	require.Equal(t, 200, post(token, a, b))
+	require.Empty(t, s.deliveries(t))
+	b.Labels["severity"] = "warning"
+	b.EndsAt = b.EndsAt.Add(time.Minute)
+	require.Equal(t, 200, post(token, b))
+	require.Len(t, s.rows(t), 1)
+	require.Len(t, sent, 2)
+	a.EndsAt = now
+	require.Equal(t, 200, post(token, a))
+	require.Empty(t, s.rows(t))
+	c := sample("c")
+	require.Equal(t, 200, post(token, c))
+	db := restart(t, s, now)
+	r = build(db)
+	require.NoError(t, r.Publish(2, TypeSettings{}, []config.PersistenceRule{}))
+	require.Equal(t, 200, post(token, a))
+	require.Len(t, sent, 2)
+	now = now.Add(61 * time.Second)
+	c.EndsAt = now.Add(5 * time.Minute)
+	require.Equal(t, 200, post(token, c))
+	require.Len(t, db.deliveries(t), 1)
+	require.Len(t, sent, 2)
+	require.NoError(t, db.Ack(db.deliveries(t)[0].ID))
+	c.EndsAt = c.EndsAt.Add(time.Minute)
+	require.Equal(t, 200, post(token, c))
+	require.Len(t, sent, 3)
+	c.EndsAt = now
+	require.Equal(t, 200, post(token, c))
+	require.True(t, db.deliveries(t)[0].Clear)
+	require.Len(t, sent, 3)
+	require.NoError(t, db.Close())
+	require.Equal(t, 200, post(token, sample("ordinary")))
+	require.Len(t, sent, 4)
+}
+
+func TestExpiredReceiverFence(t *testing.T) {
+	t.Parallel()
+	for _, clearFirst := range []bool{true, false} {
+		s, e, n := fixture(t)
+		a := VMAlert{StartsAt: n, EndsAt: n.Add(time.Minute)}
+		_, err := s.ObserveVMAlert(e.Key, vmSource, a, policy(), n)
+		require.NoError(t, err)
+		at := n.Add(20 * time.Minute)
+		require.NoError(t, s.Advance(at))
+		db := restart(t, s, at)
+		require.Empty(t, db.rows(t))
+		if clearFirst {
+			a.EndsAt = at
+			state, err := db.ObserveVMAlert(e.Key, vmSource, a, Policy{}, at)
+			require.NoError(t, err)
+			require.Equal(t, Discarded, state)
+		}
+		a.EndsAt = at.Add(time.Minute)
+		state, err := db.ObserveVMAlert(e.Key, vmSource, a, policy(), at)
+		if clearFirst {
+			require.ErrorIs(t, err, ErrStale)
+		} else {
+			require.NoError(t, err)
+			require.Equal(t, Pending, state)
+			require.Equal(t, at, db.rows(t)[0].FirstSeen)
+		}
+		require.Empty(t, db.deliveries(t))
+	}
+}
