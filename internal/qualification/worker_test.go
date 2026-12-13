@@ -143,3 +143,33 @@ func TestDamagedTimerBacklog(t *testing.T) {
 		t.Fatal("missing timer diagnostic")
 	}
 }
+
+func TestWorkerProgressPastRefusals(t *testing.T) {
+	t.Parallel()
+	s, e, n := fixture(t)
+	s.limit = 32
+	for i := range 20 {
+		e.Resource = string(rune('a' + i))
+		a := VMAlert{StartsAt: n, EndsAt: n.Add(time.Hour)}
+		_, err := s.ObserveVMAlert(e.Key, vmSource, a, policy(), n)
+		require.NoError(t, err)
+		a.EndsAt = a.EndsAt.Add(time.Minute)
+		_, err = s.ObserveVMAlert(e.Key, vmSource, a, policy(), n.Add(16*time.Minute))
+		require.NoError(t, err)
+	}
+	refused := map[string]bool{}
+	require.ErrorIs(t, s.deliver(t.Context(), func(ctx context.Context, group []Delivery) ([]string, error) {
+		refused[group[0].ID] = true
+		return nil, ErrDelivery
+	}), ErrDelivery)
+	require.Len(t, refused, 16)
+	var successes int
+	require.ErrorIs(t, s.deliver(t.Context(), func(ctx context.Context, group []Delivery) ([]string, error) {
+		if refused[group[0].ID] {
+			return nil, ErrDelivery
+		}
+		successes++
+		return []string{group[0].ID}, nil
+	}), ErrDelivery)
+	require.Equal(t, 4, successes)
+}

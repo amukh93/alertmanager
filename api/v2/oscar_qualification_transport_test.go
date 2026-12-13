@@ -1,0 +1,86 @@
+// Copyright The Prometheus Authors
+// Licensed under the Apache License, Version 2.0.
+
+package v2
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	q "github.com/prometheus/alertmanager/internal/qualification"
+)
+
+func TestQualificationTransport(t *testing.T) {
+	key := bytes.Repeat([]byte("x"), 32)
+	group := []q.Delivery{{ID: "fire"}, {ID: "clear"}}
+	for _, mode := range []string{"ok", "redirect", "bad-mac", "wrong-id", "missing", "paired"} {
+		t.Run(mode, func(t *testing.T) {
+			python, script := os.Getenv("OSCAR_SCOPE_PYTHON"), os.Getenv("OSCAR_TRANSPORT_SCRIPT")
+			if mode == "paired" && (python == "" || script == "") {
+				t.Skip("requires backend ASGI fixture")
+			}
+			client := &http.Client{Transport: ownerTransport(func(req *http.Request) (*http.Response, error) {
+				require.Empty(t, req.Header.Get("Authorization"))
+				require.Equal(t, "http://alertmanager-middleware:9400"+qualificationPath, req.URL.String())
+				data, err := io.ReadAll(req.Body)
+				require.NoError(t, err)
+				signature := req.Header.Get(qualificationHeader + "Signature")
+				body := []byte(`["fire","clear"]`)
+				if mode == "wrong-id" {
+					body = []byte(`["clear","fire"]`)
+				}
+				proof := qualificationMAC(key, "oscar-receipt-v1", signature, qualificationDigest(body))
+				if mode == "paired" {
+					headers := map[string]string{}
+					for k := range req.Header {
+						headers[k] = req.Header.Get(k)
+					}
+					raw, err := json.Marshal(map[string]any{"headers": headers, "body": data})
+					require.NoError(t, err)
+					cmd := exec.CommandContext(req.Context(), python, script)
+					cmd.Stdin = bytes.NewReader(raw)
+					var stderr bytes.Buffer
+					cmd.Stderr = &stderr
+					out, err := cmd.Output()
+					require.NoError(t, err, stderr.String())
+					var receipt struct {
+						Body  []byte
+						Proof string
+					}
+					require.NoError(t, json.Unmarshal(out, &receipt))
+					body, proof = receipt.Body, receipt.Proof
+				}
+				res := &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(bytes.NewReader(body))}
+				if mode == "bad-mac" {
+					proof = strings.Repeat("0", 64)
+				}
+				if mode != "missing" {
+					res.Header.Set(qualificationHeader+"Receipt", proof)
+				}
+				if mode == "redirect" {
+					res.StatusCode = 307
+				}
+				return res, nil
+			})}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			ids, err := qualificationAcceptor(client, "http", key)(ctx, group)
+			if mode == "paired" || mode == "ok" {
+				require.NoError(t, err)
+				require.Equal(t, []string{"fire", "clear"}, ids)
+			} else {
+				require.ErrorIs(t, err, q.ErrDelivery)
+			}
+		})
+	}
+}
