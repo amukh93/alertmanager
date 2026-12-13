@@ -242,6 +242,10 @@ func (m *managedOverlay) prepare(compiled *CompiledManagedInhibition, generation
 	if err != nil {
 		return "", err
 	}
+	return m.prepareBytes(data)
+}
+
+func (m *managedOverlay) prepareBytes(data []byte) (string, error) {
 	f, err := os.CreateTemp(filepath.Dir(m.path), ".oscar-inhibition-*")
 	if err != nil {
 		return "", err

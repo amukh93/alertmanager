@@ -23,7 +23,33 @@ import (
 	ops "github.com/prometheus/alertmanager/api/v2/restapi/operations/alert"
 )
 
+type pageControls struct {
+	ServerTime time.Time           `json:"server_time"`
+	Silenced   bool                `json:"silenced"`
+	Inhibited  bool                `json:"inhibited"`
+	Unknown    bool                `json:"unknown"`
+	Pending    []persistenceAction `json:"pending"`
+}
+
+func (api *API) pageControls(a *alert.Alert, status alert.AlertStatus, now time.Time) pageControls {
+	pending, unknown := api.persistenceControls(a, now)
+	if pending == nil {
+		pending = []persistenceAction{}
+	}
+	return pageControls{now.UTC(), len(status.SilencedBy) > 0, len(status.InhibitedBy) > 0, unknown, pending}
+}
+
+func (c pageControls) matches(filters []string) bool {
+	for _, f := range filters {
+		if (f == "silenced" && !c.Silenced) || (f == "inhibited" && !c.Inhibited) || (f == "unknown" && !c.Unknown) || (f == "persistence" && len(c.Pending) == 0) {
+			return false
+		}
+	}
+	return true
+}
+
 type pageCandidate struct {
+	controls         pageControls
 	a                *alert.Alert
 	status           alert.AlertStatus
 	receivers        []string
@@ -67,10 +93,19 @@ func (api *API) oscarAlertsPage(p ops.GetOscarAlertsPageParams, q url.Values, sc
 		return ops.NewGetOscarAlertsPageBadRequest().WithPayload(err.Error())
 	}
 	var err error
-	allowed := map[string]bool{"page": true, "perPage": true, "column": true, "order": true, "active": true, "silenced": true, "inhibited": true, "unprocessed": true, "receiver": true, "severity": true, "quick_search": true, "filter": true, "receiver_matchers": true, "grid_filter": true, "base_filter": true}
+	allowed := map[string]bool{"page": true, "perPage": true, "column": true, "order": true, "active": true, "silenced": true, "inhibited": true, "unprocessed": true, "receiver": true, "severity": true, "quick_search": true, "filter": true, "receiver_matchers": true, "delivery_controls": true, "grid_filter": true, "base_filter": true}
 	for k, v := range q {
 		if !allowed[k] || ((k != "filter" && k != "receiver_matchers") && (len(v) != 1 || v[0] == "")) {
 			return bad(fmt.Errorf("invalid query parameter %q", k))
+		}
+	}
+	var filters []string
+	if v := q.Get("delivery_controls"); v != "" {
+		for _, f := range strings.SplitN(v, ",", 5) {
+			if (f != "silenced" && f != "inhibited" && f != "persistence" && f != "unknown") || slices.Contains(filters, f) {
+				return bad(fmt.Errorf("invalid delivery_controls"))
+			}
+			filters = append(filters, f)
 		}
 	}
 	integer := func(name string, def, max int) (int, error) {
@@ -230,6 +265,12 @@ func (api *API) oscarAlertsPage(p ops.GetOscarAlertsPageParams, q url.Values, sc
 				continue
 			}
 			c := pageCandidate{a: a, status: status, receivers: receivers, fingerprint: fp}
+			if len(filters) > 0 {
+				c.controls = api.pageControls(a, status, now)
+				if !c.controls.matches(filters) {
+					continue
+				}
+			}
 			switch column {
 			case "startsAt", "starts_at":
 				c.instant = a.StartsAt.UTC().Truncate(time.Millisecond)
@@ -259,6 +300,7 @@ done:
 	}
 	start := (page - 1) * per
 	records := models.GettableAlerts{}
+	controls := map[string]models.OscarDeliveryControls{}
 	sourceSeverityByFingerprint := map[string]string{}
 	selected := []pageCandidate{}
 	if start < len(h.rows) {
@@ -283,6 +325,18 @@ done:
 					}
 				}
 			}
+			if len(filters) == 0 {
+				c.controls = api.pageControls(c.a, c.status, now)
+			}
+			e := c.controls
+			pending := make([]*models.OscarPendingAction, len(e.Pending))
+			for i, a := range e.Pending {
+				pending[i] = &models.OscarPendingAction{Action: &a.Action, AdmittedAt: new(a.AdmittedAt.Format(time.RFC3339Nano)), EligibleAt: new(a.EligibleAt.Format(time.RFC3339Nano)), Revision: &a.Revision, RuleIds: a.RuleIDs}
+				if visible != nil {
+					pending[i].RuleIds = []string{}
+				}
+			}
+			controls[c.fingerprint] = models.OscarDeliveryControls{ServerTime: new(e.ServerTime.Format(time.RFC3339Nano)), Silenced: &e.Silenced, Inhibited: &e.Inhibited, Unknown: &e.Unknown, Pending: pending}
 			records = append(records, record)
 			source := strings.ToLower(string(c.a.ProviderSource().Labels["severity"]))
 			effective := strings.ToLower(string(c.a.Labels["severity"]))
@@ -314,5 +368,5 @@ done:
 	count := int64(total)
 	pages := int64((total + per - 1) / per)
 	version := int64(2)
-	return ops.NewGetOscarAlertsPageOK().WithPayload(&models.OscarAlertPage{ContractVersion: &version, Records: records, TotalRecords: &count, TotalPages: &pages, TimingByFingerprint: timingByFingerprint, SourceSeverityByFingerprint: sourceSeverityByFingerprint})
+	return ops.NewGetOscarAlertsPageOK().WithPayload(&models.OscarAlertPage{DeliveryControlsByFingerprint: controls, ContractVersion: &version, Records: records, TotalRecords: &count, TotalPages: &pages, TimingByFingerprint: timingByFingerprint, SourceSeverityByFingerprint: sourceSeverityByFingerprint})
 }

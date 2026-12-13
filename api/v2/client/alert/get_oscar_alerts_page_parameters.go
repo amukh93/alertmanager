@@ -85,6 +85,12 @@ type GetOscarAlertsPageParams struct {
 	// Column.
 	Column *string
 
+	/* DeliveryControls.
+
+	   Comma-separated intersection of silenced, inhibited, persistence and unknown.
+	*/
+	DeliveryControls *string
+
 	// Filter.
 	Filter []string
 
@@ -208,6 +214,17 @@ func (o *GetOscarAlertsPageParams) WithColumn(column *string) *GetOscarAlertsPag
 // SetColumn adds the column to the get oscar alerts page params
 func (o *GetOscarAlertsPageParams) SetColumn(column *string) {
 	o.Column = column
+}
+
+// WithDeliveryControls adds the deliveryControls to the get oscar alerts page params
+func (o *GetOscarAlertsPageParams) WithDeliveryControls(deliveryControls *string) *GetOscarAlertsPageParams {
+	o.SetDeliveryControls(deliveryControls)
+	return o
+}
+
+// SetDeliveryControls adds the deliveryControls to the get oscar alerts page params
+func (o *GetOscarAlertsPageParams) SetDeliveryControls(deliveryControls *string) {
+	o.DeliveryControls = deliveryControls
 }
 
 // WithFilter adds the filter to the get oscar alerts page params
@@ -396,6 +413,23 @@ func (o *GetOscarAlertsPageParams) WriteToRequest(r runtime.ClientRequest, reg s
 		if qColumn != "" {
 
 			if err := r.SetQueryParam("column", qColumn); err != nil {
+				return err
+			}
+		}
+	}
+
+	if o.DeliveryControls != nil {
+
+		// query param delivery_controls
+		var qrDeliveryControls string
+
+		if o.DeliveryControls != nil {
+			qrDeliveryControls = *o.DeliveryControls
+		}
+		qDeliveryControls := qrDeliveryControls
+		if qDeliveryControls != "" {
+
+			if err := r.SetQueryParam("delivery_controls", qDeliveryControls); err != nil {
 				return err
 			}
 		}

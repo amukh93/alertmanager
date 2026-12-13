@@ -55,6 +55,7 @@ func run() int {
 		oscarInhibitionObservations       = kingpin.Flag("oscar.inhibition-observations", "Enable best-effort bounded native inhibition observations.").Bool()
 		oscarInhibitionObservationURL     = kingpin.Flag("oscar.inhibition-observation-url", "Fixed owner-service inhibition observation endpoint.").String()
 		oscarInhibitionObservationKeyFile = kingpin.Flag("oscar.inhibition-observation-key-file", "Dedicated inhibition observation credential file.").String()
+		oscarPersistenceKeyFile           = kingpin.Flag("oscar.persistence-key-file", "Dedicated OSCAR native persistence publisher credential file.").String()
 		oscarInhibitionKeyFile            = kingpin.Flag("oscar.inhibition-key-file", "Dedicated OSCAR managed inhibition service credential file.").String()
 		oscarConversionKeys               = kingpin.Flag("oscar.conversion-ingress-key", "Confined producer/key-id:secret-file admission binding; repeat for each actor.").Strings()
 		actionEnabled                     = kingpin.Flag("oscar.native-actions", "Enable the version-gated native action owner.").Bool()
@@ -143,6 +144,15 @@ func run() int {
 		}
 	}
 
+	var oscarPersistenceKey []byte
+	if *oscarPersistenceKeyFile != "" {
+		var keyErr error
+		oscarPersistenceKey, keyErr = readOscarSilenceMutationKey(*oscarPersistenceKeyFile)
+		if keyErr != nil {
+			fmt.Fprintf(os.Stderr, "invalid OSCAR persistence key file: %v\n", keyErr)
+			return 1
+		}
+	}
 	oscarInhibitionKey := []byte{}
 	if *oscarInhibitionKeyFile != "" {
 		var keyErr error
@@ -289,6 +299,7 @@ func run() int {
 		ConnectMaxRequestBodyBytes:   *connectMaxRequestBodyBytes,
 		SilenceMutationKey:           oscarSilenceKey,
 		InhibitionKey:                oscarInhibitionKey,
+		PersistenceKey:               oscarPersistenceKey,
 		InhibitionObservations:       *oscarInhibitionObservations,
 		InhibitionObservationURL:     *oscarInhibitionObservationURL,
 		InhibitionObservationKeyFile: *oscarInhibitionObservationKeyFile,

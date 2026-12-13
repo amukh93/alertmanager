@@ -68,6 +68,8 @@ var tracer = tracing.NewTracer("github.com/prometheus/alertmanager/api/v2")
 
 // API represents an Alertmanager API v2.
 type API struct {
+	persistenceKey  []byte
+	persistence     *nativePersistence
 	managedOwner    *managedOwner
 	registry        prometheus.Registerer
 	actionOwner     *nativeActionOwner
@@ -1045,6 +1047,7 @@ func (api *API) deleteSilenceHandler(params silence_ops.DeleteSilenceParams) mid
 		}
 		return silence_ops.NewDeleteSilenceInternalServerError().WithPayload(err.Error())
 	}
+	api.wakePersistence()
 	return silence_ops.NewDeleteSilenceOK()
 }
 
@@ -1085,6 +1088,7 @@ func (api *API) postSilencesHandler(params silence_ops.PostSilencesParams) middl
 		return silence_ops.NewPostSilencesBadRequest().WithPayload(err.Error())
 	}
 
+	api.wakePersistence()
 	return silence_ops.NewPostSilencesOK().WithPayload(&silence_ops.PostSilencesOKBody{
 		SilenceID: sil.Id,
 	})

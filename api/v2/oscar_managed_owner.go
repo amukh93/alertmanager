@@ -73,7 +73,7 @@ func newManagedClient(scheme, caFile, keyFile string) (*managedClient, error) {
 
 func (c *managedClient) call(ctx context.Context, action string, body any, result any) error {
 	switch action {
-	case "capability", "scan", "lookup", "reserve", "applied", "renew", "submit", "ack", "recover", "retired", "compact", "cancel-unapplied", "cancel-unpromoted":
+	case "persistence", "capability", "scan", "lookup", "reserve", "applied", "renew", "submit", "ack", "recover", "retired", "compact", "cancel-unapplied", "cancel-unpromoted":
 	default:
 		return errors.New("invalid managed action")
 	}
@@ -180,19 +180,20 @@ type managedGate struct {
 	provenUnapplied   string
 }
 type managedOwner struct {
-	eligible func(context.Context, *alert.Alert, string, string) (bool, error)
-	epoch    string
-	client   *managedClient
-	store    managedStore
-	ready    atomic.Bool
-	restored atomic.Bool
-	mu       sync.Mutex
-	gates    map[string]*managedGate
+	persistence atomic.Pointer[API]
+	eligible    func(context.Context, *alert.Alert, string, string) (bool, error)
+	epoch       string
+	client      *managedClient
+	store       managedStore
+	ready       atomic.Bool
+	restored    atomic.Bool
+	mu          sync.Mutex
+	gates       map[string]*managedGate
 }
 
 func (api *API) InstallManagedOwner(scheme, ca, key string, forbidden map[string][]byte, callback []byte) error {
 	if ca == "" && key == "" {
-		return nil
+		return api.installPersistence()
 	}
 	client, err := newManagedClient(scheme, ca, key)
 	if err != nil {
@@ -216,6 +217,9 @@ func (api *API) InstallManagedOwner(scheme, ca, key string, forbidden map[string
 	o := &managedOwner{epoch: hex.EncodeToString(random[:]), store: store, client: client, gates: make(map[string]*managedGate)}
 	o.eligible = api.managedMemberEligible
 	api.managedOwner = o
+	if err := api.installPersistence(); err != nil {
+		return err
+	}
 	go o.maintain()
 	return nil
 }
@@ -694,7 +698,7 @@ func (o *managedOwner) maintainEpisode(ctx context.Context, key string, restore 
 		return err
 	}
 	o.attachMember(a, key, s.Current)
-	if err = o.store.ApplyManaged(ctx, key, a, s.Current.stamp(), func() error { return ctx.Err() }); err != nil {
+	if err = o.store.ApplyManaged(context.WithValue(ctx, persistenceRestore{}, true), key, a, s.Current.stamp(), func() error { return ctx.Err() }); err != nil {
 		return err
 	}
 	g.appliedGeneration, g.appliedAttempt = s.Current.Generation, s.Current.claims().Attempt
@@ -702,6 +706,9 @@ func (o *managedOwner) maintainEpisode(ctx context.Context, key string, restore 
 }
 
 func (o *managedOwner) maintain() {
+	if api := o.persistence.Load(); api != nil {
+		defer api.persistence.closeScan()
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {
@@ -718,6 +725,8 @@ func (o *managedOwner) maintain() {
 	cursor := ""
 	for {
 		var capability struct {
+			Version        int   `json:"persistence_version"`
+			Term           int64 `json:"persistence_term"`
 			Contract       string
 			Worker         bool
 			Rows, Capacity int
@@ -725,6 +734,11 @@ func (o *managedOwner) maintain() {
 		err := o.client.call(ctx, "capability", map[string]any{}, &capability)
 		compatible := err == nil && capability.Contract == managedContract && capability.Capacity == maxManagedRows && capability.Rows <= maxManagedRows
 		healthy := compatible
+		if api := o.persistence.Load(); api != nil {
+			if err := api.syncPersistence(ctx, capability.Version, capability.Term); err != nil {
+				api.logger.Error("Native persistence owner unverified", "err", err)
+			}
+		}
 		if compatible {
 			var page struct{ Keys []string }
 			err = o.client.call(ctx, "scan", map[string]any{"after": cursor, "restore": restore}, &page)

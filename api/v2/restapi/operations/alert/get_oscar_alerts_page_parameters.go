@@ -59,6 +59,11 @@ type GetOscarAlertsPageParams struct {
 	*/
 	Column *string
 
+	/*Comma-separated intersection of silenced, inhibited, persistence and unknown.
+	  In: query
+	*/
+	DeliveryControls *string
+
 	/*
 	  In: query
 	  Collection Format: multi
@@ -144,6 +149,11 @@ func (o *GetOscarAlertsPageParams) BindRequest(r *http.Request, route *middlewar
 
 	qColumn, qhkColumn, _ := qs.GetOK("column")
 	if err := o.bindColumn(qColumn, qhkColumn, route.Formats); err != nil {
+		res = append(res, err)
+	}
+
+	qDeliveryControls, qhkDeliveryControls, _ := qs.GetOK("delivery_controls")
+	if err := o.bindDeliveryControls(qDeliveryControls, qhkDeliveryControls, route.Formats); err != nil {
 		res = append(res, err)
 	}
 
@@ -262,6 +272,24 @@ func (o *GetOscarAlertsPageParams) bindColumn(rawData []string, hasKey bool, for
 		return nil
 	}
 	o.Column = &raw
+
+	return nil
+}
+
+// bindDeliveryControls binds and validates parameter DeliveryControls from query.
+func (o *GetOscarAlertsPageParams) bindDeliveryControls(rawData []string, hasKey bool, formats strfmt.Registry) error {
+	var raw string
+	if len(rawData) > 0 {
+		raw = rawData[len(rawData)-1]
+	}
+
+	// Required: false
+	// AllowEmptyValue: false
+
+	if raw == "" { // empty values pass all other validations
+		return nil
+	}
+	o.DeliveryControls = &raw
 
 	return nil
 }

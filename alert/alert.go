@@ -53,6 +53,7 @@ type Alert struct {
 	ManualEpisode        string                                                      `json:"-"`
 	ManualStamp          string                                                      `json:"-"`
 	ManualTerminal       bool                                                        `json:"-"`
+	PersistenceReady     func() bool                                                 `json:"-"`
 	ManagedOperationKind string                                                      `json:"-"`
 	ManagedReceiver      bool                                                        `json:"-"`
 	ManagedMember        ManagedMembership                                           `json:"-"`
