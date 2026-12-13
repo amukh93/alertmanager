@@ -594,3 +594,60 @@ func TestPersistencePreviewDoesNotApply(t *testing.T) {
 	_, err = api.persistencePreview(set, "missing", nil)
 	require.Error(t, err)
 }
+
+func TestScopedPageControlsBeforePagingAC5(t *testing.T) {
+	store, err := mem.NewAlerts(t.Context(), time.Hour, 0, nil, promslog.NewNopLogger(), eventrecorder.NopRecorder(), prometheus.NewRegistry(), nil)
+	require.NoError(t, err)
+	t.Cleanup(store.Close)
+	api, err := NewAPI(store, nil, nil, nil, promslog.NewNopLogger(), prometheus.NewRegistry())
+	require.NoError(t, err)
+	cfg, err := config.Load("route:\n  receiver: team\nreceivers:\n- name: team\n")
+	require.NoError(t, err)
+	api.Update(cfg, func(ctx context.Context, l labelset.LabelSet) {
+		m, _ := marker.FromContext(ctx)
+		m.SetSilenced(l.Fingerprint(), []string{"maintenance"})
+		m.SetInhibited(l.Fingerprint(), []string{"secret-parent"})
+	})
+	api.Handler = api.scopedPageRoutes(api.Handler, []byte(scopeTestKey))
+	api.persistence = newPersistence(t.TempDir())
+	now := time.Now().UTC()
+	for i := 0; i < 7; i++ {
+		team := "allowed"
+		if i == 0 {
+			team = "outside"
+		}
+		a := alert.New(model.Alert{Labels: model.LabelSet{"alertname": model.LabelValue(fmt.Sprintf("alarm%d", i)), "team": model.LabelValue(team)}, StartsAt: now, EndsAt: now.Add(time.Hour)}, now, false)
+		require.NoError(t, store.Put(t.Context(), a))
+		if i != 6 {
+			api.persistence.records[identity(a)] = persistenceEvent{StartsAt: now, Fingerprint: a.Fingerprint().String(), Persistence: persistenceDecision{Pending: []persistenceAction{{Action: "ticket", AdmittedAt: now, EligibleAt: now.Add(time.Minute), Revision: 2, RuleIDs: []string{"id"}}}}}
+		}
+	}
+	var names []string
+	for page := 1; page <= 3; page++ {
+		request := fmt.Sprintf(`{"version":1,"scope":{"unrestricted":false,"allow":[{"items":[{"field":"label:team","operator":"equals","value":"allowed"}]}],"deny":[]},"query":{"column":["alertname"],"order":["asc"],"page":["%d"],"perPage":["2"],"delivery_controls":["silenced,inhibited,persistence"]}}`, page)
+		w := newScopedRecorder()
+		api.Handler.ServeHTTP(w, scopedRequest(request, "native-scoped-page-v1", time.Now()))
+		require.Equal(t, 200, w.Code, w.Body.String())
+		require.NotContains(t, w.Body.String(), "secret-parent")
+		var data struct {
+			Total    int                     `json:"total_records"`
+			Pages    int                     `json:"total_pages"`
+			Controls map[string]pageControls `json:"delivery_controls_by_fingerprint"`
+			Records  []struct {
+				Fingerprint string
+				Labels      map[string]string
+			}
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &data))
+		require.Equal(t, 5, data.Total)
+		require.Equal(t, 3, data.Pages)
+		require.Len(t, data.Controls, len(data.Records))
+		for _, row := range data.Records {
+			c := data.Controls[row.Fingerprint]
+			require.True(t, c.Silenced && c.Inhibited && !c.Unknown)
+			require.Len(t, c.Pending, 1)
+			names = append(names, row.Labels["alertname"])
+		}
+	}
+	require.Equal(t, []string{"alarm1", "alarm2", "alarm3", "alarm4", "alarm5"}, names)
+}
