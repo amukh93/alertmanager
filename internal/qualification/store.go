@@ -216,7 +216,7 @@ func read(raw []byte, v any) error {
 	return json.Unmarshal(raw[32:], v)
 }
 func (r Row) timer() []byte {
-	when := r.Deadline
+	when := r.Deadline.Add(time.Nanosecond)
 	if r.State == Verifying {
 		when = r.VerifyBy
 	}
@@ -318,7 +318,7 @@ func enqueue(tx *bolt.Tx, r *Row, now time.Time, audit *Release) error {
 	r.State = Qualified
 	return put(tx.Bucket(queue), []byte(id), d)
 }
-func advance(tx *bolt.Tx, r *Row, now time.Time, clear bool) error {
+func advance(tx *bolt.Tx, r *Row, now time.Time) error {
 	if r.State != Pending {
 		return nil
 	}
@@ -326,7 +326,7 @@ func advance(tx *bolt.Tx, r *Row, now time.Time, clear bool) error {
 		r.State = Unverified
 		return nil
 	}
-	if now.After(r.Deadline) || now.Equal(r.Deadline) && !clear {
+	if now.After(r.Deadline) {
 		return enqueue(tx, r, r.Deadline, nil)
 	}
 	return nil
@@ -454,8 +454,11 @@ func transition(tx *bolt.Tx, r *Row, e Event, hash [32]byte, now time.Time) erro
 			if !e.Continuous && r.State == Pending {
 				qualified = now.After(r.Deadline) && r.ValidUntil.After(r.Deadline)
 			}
-			if !e.Continuous && r.State != Pending {
+			if !e.Continuous && (r.State != Pending || !r.ValidUntil.After(now) && !r.ValidUntil.After(r.Deadline)) {
 				r.State = Unverified
+				r.Watermark = e.Sequence
+				r.WatermarkHash = hash
+				return nil
 			} else if qualified {
 				if err := enqueue(tx, r, r.Deadline, nil); err != nil {
 					return err
@@ -477,7 +480,7 @@ func transition(tx *bolt.Tx, r *Row, e Event, hash [32]byte, now time.Time) erro
 		}
 		r.Event = e
 	}
-	if err := advance(tx, r, now, e.Clear); err != nil {
+	if err := advance(tx, r, now); err != nil {
 		return err
 	}
 	r.Event = e
@@ -489,7 +492,7 @@ func transition(tx *bolt.Tx, r *Row, e Event, hash [32]byte, now time.Time) erro
 			if deadline.Before(r.Deadline) {
 				r.Deadline = deadline
 			}
-			if !r.Deadline.After(now) {
+			if r.Deadline.Before(now) || r.Policy.CriticalSeconds == 0 {
 				return enqueue(tx, r, now, nil)
 			}
 		}
@@ -551,7 +554,7 @@ func (s *Store) Advance(now time.Time) error {
 			if r.State == Verifying && !now.Before(r.VerifyBy) {
 				r.State = Unverified
 			}
-			if err := advance(tx, &r, now, false); err != nil {
+			if err := advance(tx, &r, now); err != nil {
 				return err
 			}
 			if err := s.save(tx, old, r); err != nil {

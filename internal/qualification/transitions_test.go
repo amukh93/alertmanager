@@ -142,3 +142,57 @@ func TestRecoveryBatch(t *testing.T) {
 		require.Equal(t, Verifying, row.State)
 	}
 }
+
+func TestDeadlineEquality(t *testing.T) {
+	t.Parallel()
+	for _, tick := range []bool{false, true} {
+		s, e, n := fixture(t)
+		_, err := s.Observe(e, policy(), n)
+		require.NoError(t, err)
+		at := n.Add(15 * time.Minute)
+		if tick {
+			require.NoError(t, s.Advance(at))
+		}
+		e.Sequence++
+		e.Clear = true
+		e.Continuous = true
+		e.ResolvedAt = at
+		state, err := s.Observe(e, Policy{Owner: Pending}, at)
+		require.NoError(t, err)
+		require.Equal(t, Discarded, state)
+		require.Empty(t, s.deliveries(t))
+	}
+}
+
+func TestClearReconciliation(t *testing.T) {
+	t.Parallel()
+	for _, tick := range []bool{false, true} {
+		for _, reopen := range []bool{false, true} {
+			s, e, n := fixture(t)
+			e.ValidUntil = n.Add(time.Minute)
+			_, err := s.Observe(e, policy(), n)
+			require.NoError(t, err)
+			at := n.Add(17 * time.Minute)
+			if tick {
+				require.NoError(t, s.Advance(at))
+			}
+			e.Sequence++
+			e.Clear = true
+			state, err := s.Observe(e, Policy{Owner: Pending}, at)
+			require.NoError(t, err)
+			require.Equal(t, Unverified, state)
+			if reopen {
+				s = restart(t, s, at)
+			}
+			e.Continuous = true
+			e.ResolvedAt = n.Add(16 * time.Minute)
+			e.Sequence++
+			_, err = s.Observe(e, Policy{Owner: Pending}, at)
+			require.NoError(t, err)
+			out := s.deliveries(t)
+			require.Len(t, out, 2)
+			require.False(t, out[0].Clear)
+			require.True(t, out[1].Clear)
+		}
+	}
+}

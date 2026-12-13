@@ -43,7 +43,7 @@ func TestNoRenewalWrites(t *testing.T) {
 		require.Equal(t, Pending, state)
 	}
 	require.Equal(t, writes, s.db.Stats().TxStats.Write)
-	require.NoError(t, s.Advance(n.Add(2*time.Hour)))
+	require.NoError(t, s.Advance(n.Add(2*time.Hour+time.Nanosecond)))
 	require.Equal(t, e.Sequence, s.deliveries(t)[0].Sequence)
 }
 
