@@ -27,11 +27,11 @@ func (s *Store) restore(now time.Time) error {
 			}
 			for _, key := range batch {
 				var r Row
-				if err := read(tx.Bucket(rows).Get(key), &r); err != nil {
-					return err
-				}
-				if !bytes.Equal(key, r.Key.bytes()) {
-					return ErrConflict
+				if err := read(tx.Bucket(rows).Get(key), &r); err != nil || !bytes.Equal(key, r.Key.bytes()) {
+					if err := quarantineActive(tx, key); err != nil {
+						return err
+					}
+					continue
 				}
 				if r.State != Pending {
 					continue
@@ -50,4 +50,32 @@ func (s *Store) restore(now time.Time) error {
 		}
 		after = batch[len(batch)-1]
 	}
+}
+
+// quarantineActive preserves the original record and fences the resource.
+// Its timer is independently quarantined by Advance if encountered.
+func quarantineActive(tx *bolt.Tx, key []byte) error {
+	index := tx.Bucket(activeIndex)
+	if waiting(State(index.Get(key))) {
+		b := tx.Bucket(counts)
+		if b.Sequence() > 0 {
+			if err := b.SetSequence(b.Sequence() - 1); err != nil {
+				return err
+			}
+		}
+	}
+	if err := tx.Bucket(quarantine).Put(key, []byte("invalid active record")); err != nil {
+		return err
+	}
+	return index.Delete(key)
+}
+
+// Diagnostics exposes persistent recovery faults independently of healthy work.
+func (s *Store) Diagnostics() error {
+	return s.db.View(func(tx *bolt.Tx) error {
+		if k, _ := tx.Bucket(quarantine).Cursor().First(); k != nil {
+			return ErrInvalid
+		}
+		return nil
+	})
 }

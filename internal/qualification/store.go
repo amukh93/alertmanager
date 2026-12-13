@@ -34,6 +34,7 @@ const (
 )
 
 var (
+	ErrMoreDue  = errors.New("additional timers due")
 	ErrDenied   = errors.New("qualification release denied")
 	ErrStale    = errors.New("stale occurrence or sequence")
 	ErrConflict = errors.New("qualification conflict")
@@ -287,7 +288,7 @@ func (s *Store) save(tx *bolt.Tx, old, r Row) error {
 	}
 	a := tx.Bucket(activeIndex)
 	if waiting(r.State) || r.State == Unverified || r.State == Qualified && !r.Clear {
-		if err := a.Put(r.Key.bytes(), []byte{1}); err != nil {
+		if err := a.Put(r.Key.bytes(), []byte(r.State)); err != nil {
 			return err
 		}
 	} else if err := a.Delete(r.Key.bytes()); err != nil {
@@ -337,13 +338,8 @@ func (s *Store) Observe(e Event, p Policy, now time.Time) (State, error) {
 	if p.Owner == Immediate || p.Owner == "" && (!p.Types.Allows(e.Source) || !p.CanConfirm || p.Seconds == 0 || e.Critical && p.CriticalSeconds == 0) {
 		return Immediate, nil
 	}
-	if (p.Owner != "" && p.Owner != Pending) || !e.Source.VerifiedScrape || e.Source.Type != "vmalert" || now.Year() < 1970 || now.Year() > 2200 || !e.Clear && (!e.ValidUntil.After(now) || e.ValidUntil.Sub(now) > 24*time.Hour) || !e.Key.valid() || e.Occurrence == 0 || e.Sequence == 0 || len(e.Payload) > 128<<10 || now.IsZero() {
+	if (p.Owner != "" && p.Owner != Pending) || !e.Source.VerifiedScrape || e.Source.Type != "vmalert" || now.Year() < 1970 || now.Year() > 2200 || !e.Clear && (!e.ValidUntil.After(now) || e.ValidUntil.Sub(now) > 24*time.Hour) || !e.Key.valid() || e.Occurrence == 0 || e.Sequence == 0 || len(e.Payload) > 128<<10 {
 		return "", ErrInvalid
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return "", bolt.ErrDatabaseNotOpen
 	}
 	e.Payload = bytes.Clone(e.Payload)
 	content := e
@@ -353,6 +349,11 @@ func (s *Store) Observe(e Event, p Policy, now time.Time) (State, error) {
 		return "", err
 	}
 	hash := sha256.Sum256(raw)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return "", bolt.ErrDatabaseNotOpen
+	}
 	if state, err := s.renew(e, hash, now); err != nil || state != "" {
 		return state, err
 	}
@@ -474,9 +475,12 @@ func transition(tx *bolt.Tx, r *Row, e Event, hash [32]byte, now time.Time) erro
 		}
 		return nil
 	}
-	if r.State == Pending && !r.ValidUntil.After(now) && !r.ValidUntil.After(r.Deadline) && !e.Clear {
+	if r.State == Pending && !r.ValidUntil.After(now) && !r.ValidUntil.After(r.Deadline) {
 		if !e.Continuous {
-			return ErrStale
+			r.State = Unverified
+			r.Watermark = e.Sequence
+			r.WatermarkHash = hash
+			return nil
 		}
 		r.Event = e
 	}
@@ -485,16 +489,13 @@ func transition(tx *bolt.Tx, r *Row, e Event, hash [32]byte, now time.Time) erro
 	}
 	r.Event = e
 	r.Hash = hash
-	switch r.State {
-	case Pending:
-		if e.Critical {
-			deadline := r.FirstSeen.Add(time.Duration(r.Policy.CriticalSeconds) * time.Second)
-			if deadline.Before(r.Deadline) {
-				r.Deadline = deadline
-			}
-			if r.Deadline.Before(now) || r.Policy.CriticalSeconds == 0 {
-				return enqueue(tx, r, now, nil)
-			}
+	if r.State == Pending && e.Critical {
+		deadline := r.FirstSeen.Add(time.Duration(r.Policy.CriticalSeconds) * time.Second)
+		if deadline.Before(r.Deadline) {
+			r.Deadline = deadline
+		}
+		if r.Deadline.Before(now) || r.Policy.CriticalSeconds == 0 {
+			return enqueue(tx, r, now, nil)
 		}
 	}
 	return nil
@@ -542,6 +543,13 @@ func (s *Store) Advance(now time.Time) error {
 			}
 			if err != nil {
 				diagnostic = err
+				if old.Key == key && key.valid() && waiting(old.State) && err == ErrConflict {
+					suspect := old
+					suspect.State = Unverified
+					if err := s.save(tx, old, suspect); err != nil {
+						return err
+					}
+				}
 				if err := tx.Bucket(quarantine).Put(k, []byte(err.Error())); err != nil {
 					return err
 				}
@@ -560,6 +568,9 @@ func (s *Store) Advance(now time.Time) error {
 			if err := s.save(tx, old, r); err != nil {
 				return err
 			}
+		}
+		if k, _ := index.Cursor().First(); k != nil && (len(k) < 9 || binary.BigEndian.Uint64(k) <= uint64(now.UnixNano())) {
+			diagnostic = errors.Join(diagnostic, ErrMoreDue)
 		}
 		return nil
 	})

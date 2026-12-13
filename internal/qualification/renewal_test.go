@@ -110,3 +110,35 @@ func TestCorruptDeliveryIsolation(t *testing.T) {
 	require.Len(t, out, 1)
 	require.Equal(t, e.Key, out[0].Key)
 }
+
+func BenchmarkRenew(b *testing.B) {
+	for _, name := range []string{"bypass", "held"} {
+		b.Run(name, func(b *testing.B) {
+			s, err := Open(filepath.Join(b.TempDir(), "sample.db"), true, 10)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer s.Close()
+			n := time.Now()
+			e := Event{Key: Key{"site", "producer", "cpu"}, Source: Source{"vmalert", true}, Occurrence: 1, Sequence: 1, ValidUntil: n.Add(time.Minute), Payload: make([]byte, 1024)}
+			p := policy()
+			if name == "bypass" {
+				p = Policy{}
+			}
+			if _, err = s.Observe(e, p, n); err != nil {
+				b.Fatal(err)
+			}
+			before := s.db.Stats().TxStats.Write
+			b.ReportAllocs()
+			for b.Loop() {
+				e.Sequence++
+				if _, err = s.Observe(e, p, n); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if s.db.Stats().TxStats.Write != before {
+				b.Fatal("unexpected renewal writes")
+			}
+		})
+	}
+}

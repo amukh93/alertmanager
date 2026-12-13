@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	bolt "go.etcd.io/bbolt"
 )
 
 func TestProofIndependentOfScheduler(t *testing.T) {
@@ -141,6 +142,8 @@ func TestRecoveryBatch(t *testing.T) {
 	for _, row := range rows {
 		require.Equal(t, Verifying, row.State)
 	}
+	require.ErrorIs(t, r.Advance(n.Add(4*time.Minute)), ErrMoreDue)
+	require.NoError(t, r.Advance(n.Add(4*time.Minute)))
 }
 
 func TestDeadlineEquality(t *testing.T) {
@@ -195,4 +198,33 @@ func TestClearReconciliation(t *testing.T) {
 			require.True(t, out[1].Clear)
 		}
 	}
+}
+
+func TestRenewalAfterGap(t *testing.T) {
+	t.Parallel()
+	s, e, n := fixture(t)
+	e.ValidUntil = n.Add(time.Minute)
+	_, err := s.Observe(e, policy(), n)
+	require.NoError(t, err)
+	e.ValidUntil = n.Add(4 * time.Minute)
+	e.Sequence++
+	state, err := s.Observe(e, Policy{Owner: Pending}, n.Add(2*time.Minute))
+	require.NoError(t, err)
+	require.Equal(t, Unverified, state)
+}
+
+func TestReopenCorruption(t *testing.T) {
+	t.Parallel()
+	s, e, n := fixture(t)
+	_, err := s.Observe(e, policy(), n)
+	require.NoError(t, err)
+	key := e.Key
+	e.Resource = "healthy"
+	_, err = s.Observe(e, policy(), n)
+	require.NoError(t, err)
+	require.NoError(t, s.db.Update(func(tx *bolt.Tx) error { return tx.Bucket(rows).Put(key.bytes(), []byte("corrupt")) }))
+	r := restart(t, s, n)
+	require.ErrorIs(t, r.Diagnostics(), ErrInvalid)
+	require.Len(t, r.rows(t), 1)
+	require.Equal(t, e.Key, r.rows(t)[0].Key)
 }
