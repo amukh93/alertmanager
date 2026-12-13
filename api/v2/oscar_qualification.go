@@ -64,6 +64,10 @@ func (api *API) capturePage(ctx context.Context, scope *pageScope, fold *oscarCa
 		if !scope.matches(a, fold) {
 			continue
 		}
+		if row.Deadline.IsZero() {
+			iter.Close()
+			return nil, nil, now, q.ErrInvalid
+		}
 		fp := a.Fingerprint()
 		if prior, exists := projected[fp]; exists {
 			if !a.Labels.Equal(prior.a.Labels) {
@@ -75,10 +79,6 @@ func (api *API) capturePage(ctx context.Context, scope *pageScope, fold *oscarCa
 			if a.StartsAt.Before(prior.a.StartsAt) || a.StartsAt.Equal(prior.a.StartsAt) && !row.Deadline.After(prior.pending.EligibleAt) {
 				continue
 			}
-		}
-		if row.Deadline.IsZero() {
-			iter.Close()
-			return nil, nil, now, q.ErrInvalid
 		}
 		projected[fp] = waitProjection{a: a, unknown: row.State == q.Unverified, pending: persistenceAction{
 			Action: string(row.State), Revision: row.Policy.Revision, RuleIDs: []string{row.Policy.Rule}, AdmittedAt: row.FirstSeen.UTC(), EligibleAt: row.Deadline.UTC(),

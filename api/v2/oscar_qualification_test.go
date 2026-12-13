@@ -120,10 +120,22 @@ func TestNativeQualificationPage(t *testing.T) {
 	a.StartsAt = time.Now().UTC()
 	raw, err := json.Marshal(a)
 	require.NoError(t, err)
-	for _, producer := range []string{"replica1", "replica2"} {
-		_, err = s.ObserveVMAlert(q.Key{Scope: "site", Producer: producer, Resource: "cpu"}, q.Source{Type: "vmalert", VerifiedScrape: true}, q.VMAlert{StartsAt: a.StartsAt, EndsAt: a.EndsAt, Payload: raw}, q.Policy{Types: policy, Revision: 4, Rule: "private", Seconds: 60}, a.StartsAt)
+	for i, producer := range []string{"replica1", "replica2"} {
+		_, err = s.ObserveVMAlert(q.Key{Scope: "site", Producer: producer, Resource: "cpu"}, q.Source{Type: "vmalert", VerifiedScrape: true}, q.VMAlert{StartsAt: a.StartsAt, EndsAt: a.EndsAt, Payload: raw}, q.Policy{Types: policy, Revision: 4, Rule: "private", Seconds: 60 + i*30}, a.StartsAt)
 		require.NoError(t, err)
 	}
 	require.Len(t, read(2, "blue", "{}").Records, 2)
 	require.Len(t, read(2, "blue", `{"delivery_controls":["persistence"]}`).Records, 1)
+	waitPage := read(2, "blue", `{"delivery_controls":["persistence"]}`)
+	wait := waitPage.DeliveryControlsByFingerprint[a.Fingerprint().String()].Pending[0]
+	require.Equal(t, a.StartsAt.Add(90*time.Second).Format(time.RFC3339Nano), *wait.EligibleAt)
+	// Use a fresh provider as on a process restart. A later firing shadows both older waits.
+	next, err := mem.NewAlerts(t.Context(), time.Hour, 0, nil, promslog.NewNopLogger(), eventrecorder.NopRecorder(), prometheus.NewRegistry(), nil)
+	require.NoError(t, err)
+	t.Cleanup(next.Close)
+	api.alerts = next
+	a.StartsAt = a.StartsAt.Add(time.Second)
+	require.NoError(t, next.Put(t.Context(), alert.New(a, time.Now(), false)))
+	require.Empty(t, read(2, "blue", `{"delivery_controls":["persistence"]}`).Records)
+	require.Len(t, read(2, "blue", "{}").Records, 1)
 }

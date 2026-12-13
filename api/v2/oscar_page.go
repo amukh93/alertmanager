@@ -315,12 +315,15 @@ func (api *API) oscarAlertsPage(p ops.GetOscarAlertsPageParams, q url.Values, sc
 					if !source.StartsAt.After(wait.a.StartsAt) {
 						continue
 					}
-					delete(projected, source.Fingerprint())
+
 				}
 			}
 			a := api.actionView(item.Data)
 			if a == nil {
 				continue
+			}
+			if projected != nil {
+				delete(projected, item.Data.ProviderSource().Fingerprint())
 			}
 			consider(a, nil)
 		}
