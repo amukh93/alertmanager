@@ -11,35 +11,41 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
-func restart(t *testing.T, s *Store) *Store {
+func restart(t *testing.T, s *Store, now time.Time) *Store {
 	t.Helper()
 	require.NoError(t, s.Close())
-	r, err := Open(s.path, false, s.limit)
+	r, err := openAt(s.path, false, s.limit, now)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, r.Close()) })
 	return r
 }
 
 func TestRecoveryExpiry(t *testing.T) {
+	t.Parallel()
 	s, e, n := fixture(t)
 	_, err := s.Observe(e, policy(), n)
 	require.NoError(t, err)
-	r := restart(t, s)
-	require.NoError(t, r.Advance(n.Add(16*time.Minute)))
+	r := restart(t, s, n.Add(17*time.Minute))
+	require.NoError(t, r.Advance(n.Add(17*time.Minute)))
 	e.Sequence++
 	e.Payload = []byte("unconfirmed")
 	_, err = r.Observe(e, policy(), n.Add(18*time.Minute))
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), r.rows(t)[0].Sequence)
 	require.NoError(t, r.Advance(e.ValidUntil))
-	require.Empty(t, r.rows(t))
+	require.Equal(t, Unverified, r.rows(t)[0].State)
 	e.Continuous = true
 	e.Sequence++
-	_, err = r.Observe(e, policy(), e.ValidUntil)
-	require.ErrorIs(t, err, ErrStale)
+	now := e.ValidUntil
+	e.ValidUntil = now.Add(time.Minute)
+	state, err := r.Observe(e, policy(), now)
+	require.NoError(t, err)
+	require.Equal(t, Pending, state)
+	require.Equal(t, now, r.rows(t)[0].FirstSeen)
 }
 
 func TestRotationAndClock(t *testing.T) {
+	t.Parallel()
 	s, e, n := fixture(t)
 	for _, k := range []string{"a", "b"} {
 		e.Resource = k
@@ -61,6 +67,7 @@ func TestRotationAndClock(t *testing.T) {
 }
 
 func TestBadTimerIsolation(t *testing.T) {
+	t.Parallel()
 	s, e, n := fixture(t)
 	_, err := s.Observe(e, policy(), n)
 	require.NoError(t, err)
@@ -70,10 +77,11 @@ func TestBadTimerIsolation(t *testing.T) {
 }
 
 func TestRecoveryClearOrder(t *testing.T) {
+	t.Parallel()
 	s, e, n := fixture(t)
 	_, err := s.Observe(e, policy(), n)
 	require.NoError(t, err)
-	r := restart(t, s)
+	r := restart(t, s, n.Add(17*time.Minute))
 	e.Sequence++
 	e.Clear = true
 	e.Continuous = true
@@ -82,7 +90,7 @@ func TestRecoveryClearOrder(t *testing.T) {
 	require.NoError(t, err)
 	one, err := r.Outbox(1)
 	require.NoError(t, err)
-	require.Len(t, one, 1)
+	require.Len(t, one, 2)
 	require.False(t, one[0].Clear)
 	require.Equal(t, policy().Revision, one[0].Revision)
 	pair := r.deliveries(t)
@@ -97,11 +105,12 @@ func TestRecoveryClearOrder(t *testing.T) {
 }
 
 func TestGenerationAndCapacity(t *testing.T) {
+	t.Parallel()
 	s, e, n := fixture(t)
 	s.limit = 1
 	_, err := s.Observe(e, policy(), n)
 	require.NoError(t, err)
-	r := restart(t, s)
+	r := restart(t, s, n)
 	e.Occurrence++
 	state, err := r.Observe(e, policy(), n.Add(time.Minute))
 	require.NoError(t, err)

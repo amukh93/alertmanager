@@ -33,7 +33,7 @@ func TestShortPulseAC2(t *testing.T) {
 	require.Equal(t, Immediate, decision)
 	require.Empty(t, s.rows(t))
 	require.Empty(t, s.deliveries(t))
-	decision, err = s.Observe(e, policy(), now)
+	decision, err = s.Observe(e, Policy{Owner: Immediate}, now)
 	require.NoError(t, err)
 	require.Equal(t, Immediate, decision)
 	e.Occurrence++
@@ -42,11 +42,11 @@ func TestShortPulseAC2(t *testing.T) {
 	require.Equal(t, Pending, decision)
 	require.Equal(t, 10*time.Minute, s.rows(t)[0].Remaining(now.Add(5*time.Minute)))
 	e.Sequence++
-	_, err = s.Observe(e, Policy{}, now.Add(6*time.Minute))
+	_, err = s.Observe(e, Policy{Owner: Pending}, now.Add(6*time.Minute))
 	require.NoError(t, err)
 	e.Sequence++
 	e.Clear = true
-	decision, err = s.Observe(e, Policy{}, now.Add(15*time.Minute))
+	decision, err = s.Observe(e, Policy{Owner: Pending}, now.Add(15*time.Minute))
 	require.NoError(t, err)
 	require.Equal(t, Discarded, decision)
 	require.Empty(t, s.rows(t))
@@ -63,7 +63,7 @@ func TestRestartAC4(t *testing.T) {
 	_, err := s.Observe(e, policy(), now)
 	require.NoError(t, err)
 	require.NoError(t, s.Close())
-	r, err := Open(s.path, false, 10)
+	r, err := openAt(s.path, false, 10, now.Add(16*time.Minute))
 	require.NoError(t, err)
 	defer r.Close()
 	require.NoError(t, r.Advance(now.Add(16*time.Minute)))
@@ -84,12 +84,12 @@ func TestRestartAC4(t *testing.T) {
 	require.NoError(t, r.Ack(out[0].ID))
 	require.Empty(t, r.deliveries(t))
 	require.NoError(t, r.Close())
-	r2, err := Open(s.path, false, 10)
+	r2, err := openAt(s.path, false, 10, now.Add(16*time.Minute))
 	require.NoError(t, err)
 	defer r2.Close()
 	e.Sequence++
 	e.Clear = true
-	_, err = r2.Observe(e, Policy{}, now.Add(18*time.Minute))
+	_, err = r2.Observe(e, Policy{Owner: Pending}, now.Add(18*time.Minute))
 	require.NoError(t, err)
 	clear := r2.deliveries(t)
 	require.Len(t, clear, 1)

@@ -36,6 +36,7 @@ func TestReceiverScope(t *testing.T) {
 	require.Equal(t, Pending, state)
 	p.Types, err = (TypeSettings{Included: []string{"vmalert"}, Excluded: []string{"vmalert"}}).Compile()
 	require.NoError(t, err)
+	p.Owner = Pending
 	e.Sequence++
 	state, err = s.Observe(e, p, now.Add(time.Minute))
 	require.NoError(t, err)
@@ -46,6 +47,7 @@ func TestReceiverScope(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, Discarded, state)
 	e.Clear = false
+	p.Owner = ""
 	e.Occurrence++
 	state, err = s.Observe(e, p, now.Add(3*time.Minute))
 	require.NoError(t, err)

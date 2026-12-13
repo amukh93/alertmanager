@@ -12,6 +12,8 @@ import (
 // Retire removes a terminal fence only after the trusted adapter has durably
 // rejected all future replays through this occurrence. Never infer this from age.
 func (s *Store) Retire(key Key, through uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.db.Update(func(tx *bolt.Tx) error {
 		r, err := s.load(tx, key)
 		if err != nil {
@@ -20,7 +22,7 @@ func (s *Store) Retire(key Key, through uint64) error {
 		if r.State == "" {
 			return nil
 		}
-		if r.Occurrence != through || r.State != Discarded && !(r.State == Immediate && r.Clear) {
+		if r.Occurrence != through || r.State != Discarded {
 			return ErrConflict
 		}
 		return removeRecord(tx.Bucket(rows), key.bytes())
@@ -30,6 +32,8 @@ func (s *Store) Retire(key Key, through uint64) error {
 // RetireAudit requires an archived record and an expired command retry horizon.
 // Only a trusted retention worker can supply that acknowledgment.
 func (s *Store) RetireAudit(cmd Release) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.db.Update(func(tx *bolt.Tx) error {
 		id, _ := json.Marshal([]string{cmd.Scope, cmd.Actor, cmd.Request})
 		b := tx.Bucket(audits)
