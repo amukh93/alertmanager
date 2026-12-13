@@ -22,9 +22,13 @@ func (s *Store) Retire(key Key, through uint64) error {
 		if r.State == "" {
 			return nil
 		}
-		if r.Occurrence != through || r.State != Discarded {
+		if r.Occurrence != through || r.State != Discarded && r.State != Unverified {
 			return ErrConflict
 		}
+		if err := tx.Bucket(activeIndex).Delete(key.bytes()); err != nil {
+			return err
+		}
+		tx.OnCommit(func() { delete(s.marks, key) })
 		return removeRecord(tx.Bucket(rows), key.bytes())
 	})
 }

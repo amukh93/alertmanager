@@ -89,6 +89,7 @@ func TestRestartAC4(t *testing.T) {
 	defer r2.Close()
 	e.Sequence++
 	e.Clear = true
+	e.ResolvedAt = now.Add(18 * time.Minute)
 	_, err = r2.Observe(e, Policy{Owner: Pending}, now.Add(18*time.Minute))
 	require.NoError(t, err)
 	clear := r2.deliveries(t)

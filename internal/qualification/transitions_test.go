@@ -1,0 +1,144 @@
+// Copyright The Prometheus Authors
+// Licensed under the Apache License, Version 2.0.
+
+package qualification
+
+import (
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestProofIndependentOfScheduler(t *testing.T) {
+	t.Parallel()
+	for _, tick := range []bool{true, false} {
+		s, e, n := fixture(t)
+		e.ValidUntil = n.Add(time.Minute)
+		_, err := s.Observe(e, policy(), n)
+		require.NoError(t, err)
+		at := n.Add(16 * time.Minute)
+		if tick {
+			require.NoError(t, s.Advance(at))
+		}
+		e.ValidUntil = at.Add(time.Minute)
+		e.Sequence++
+		e.Continuous = true
+		state, err := s.Observe(e, Policy{Owner: Pending}, at)
+		require.NoError(t, err)
+		require.Equal(t, Qualified, state)
+		require.Equal(t, n, s.deliveries(t)[0].FirstSeen)
+	}
+}
+
+func TestLateClearEvidence(t *testing.T) {
+	t.Parallel()
+	for _, minutes := range []int{14, 15, 16, 18} {
+		s, e, n := fixture(t)
+		_, err := s.Observe(e, policy(), n)
+		require.NoError(t, err)
+		e.Sequence++
+		e.Clear = true
+		e.Continuous = true
+		e.ResolvedAt = n.Add(time.Duration(minutes) * time.Minute)
+		_, err = s.Observe(e, Policy{Owner: Pending}, n.Add(17*time.Minute))
+		if minutes > 17 {
+			require.ErrorIs(t, err, ErrInvalid)
+		} else {
+			require.NoError(t, err)
+		}
+		if minutes == 16 {
+			require.Len(t, s.deliveries(t), 2)
+		} else {
+			require.Empty(t, s.deliveries(t))
+		}
+	}
+}
+
+func TestAllRenewalsInMemory(t *testing.T) {
+	t.Parallel()
+	s, e, n := fixture(t)
+	_, err := s.Observe(e, policy(), n)
+	require.NoError(t, err)
+	r := restart(t, s, n.Add(time.Minute))
+	verify := func(want State, at time.Time) {
+		t.Helper()
+		before := r.db.Stats().TxStats.Write
+		for range 5 {
+			e.Sequence++
+			state, err := r.Observe(e, Policy{Owner: Pending}, at)
+			require.NoError(t, err)
+			require.Equal(t, want, state)
+		}
+		require.Equal(t, before, r.db.Stats().TxStats.Write)
+	}
+	verify(Verifying, n.Add(90*time.Second))
+	e.Sequence++
+	e.Continuous = true
+	_, err = r.Observe(e, Policy{Owner: Pending}, n.Add(100*time.Second))
+	require.NoError(t, err)
+	require.NoError(t, r.Advance(n.Add(16*time.Minute)))
+	verify(Qualified, n.Add(17*time.Minute))
+	require.NoError(t, r.Ack(r.deliveries(t)[0].ID))
+	verify(Accepted, n.Add(18*time.Minute))
+}
+
+func TestAmbiguousClear(t *testing.T) {
+	t.Parallel()
+	s, e, n := fixture(t)
+	_, err := s.Observe(e, policy(), n)
+	require.NoError(t, err)
+	r := restart(t, s, n.Add(16*time.Minute))
+	e.Clear = true
+	e.Sequence++
+	state, err := r.Observe(e, Policy{Owner: Pending}, n.Add(17*time.Minute))
+	require.NoError(t, err)
+	require.Equal(t, Unverified, state)
+	require.Empty(t, r.deliveries(t))
+	require.NoError(t, r.Retire(e.Key, e.Occurrence))
+	require.Empty(t, r.rows(t))
+}
+
+func TestReconcileBeforeRefire(t *testing.T) {
+	t.Parallel()
+	s, e, n := fixture(t)
+	_, err := s.Observe(e, policy(), n)
+	require.NoError(t, err)
+	require.NoError(t, s.Advance(n.Add(16*time.Minute)))
+	require.NoError(t, s.Ack(s.deliveries(t)[0].ID))
+	next := e
+	next.Occurrence++
+	at := n.Add(20 * time.Minute)
+	_, err = s.Observe(next, policy(), at)
+	var prior *PriorOccurrence
+	require.ErrorAs(t, err, &prior)
+	require.Equal(t, e.Occurrence, prior.Occurrence)
+	e.Sequence++
+	e.Clear = true
+	e.Continuous = true
+	e.ResolvedAt = n.Add(19 * time.Minute)
+	_, err = s.Observe(e, Policy{Owner: Pending}, at)
+	require.NoError(t, err)
+	require.NoError(t, s.Ack(s.deliveries(t)[0].ID))
+	state, err := s.Observe(next, policy(), at)
+	require.NoError(t, err)
+	require.Equal(t, Pending, state)
+}
+
+func TestRecoveryBatch(t *testing.T) {
+	t.Parallel()
+	s, e, n := fixture(t)
+	s.limit = 130
+	for i := range 130 {
+		e.Resource = strconv.Itoa(i)
+		_, err := s.Observe(e, policy(), n)
+		require.NoError(t, err)
+	}
+	r := restart(t, s, n.Add(time.Minute))
+	rows := r.rows(t)
+	require.Len(t, rows, 130)
+	for _, row := range rows {
+		require.Equal(t, Verifying, row.State)
+	}
+}

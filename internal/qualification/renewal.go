@@ -1,0 +1,72 @@
+// Copyright The Prometheus Authors
+// Licensed under the Apache License, Version 2.0.
+
+package qualification
+
+import (
+	"time"
+
+	bolt "go.etcd.io/bbolt"
+)
+
+// PriorOccurrence requests authoritative reconciliation before a refire.
+// Replay the prior source clear through Observe and retry the new event once
+// durable deliveries drain. Never synthesize a clear from a new firing.
+type PriorOccurrence struct {
+	Occurrence uint64
+	State      State
+}
+
+func (p *PriorOccurrence) Error() string { return "prior occurrence requires reconciliation" }
+func (p *PriorOccurrence) Unwrap() error { return ErrConflict }
+
+type mark struct {
+	occurrence, sequence uint64
+	hash                 [32]byte
+}
+
+// renew runs under the store lock. Only durable transitions use the writer.
+func (s *Store) renew(e Event, hash [32]byte, now time.Time) (State, error) {
+	if e.Clear {
+		return "", nil
+	}
+	r, ok := s.hot[e.Key]
+	if !ok {
+		err := s.db.View(func(tx *bolt.Tx) error {
+			var err error
+			r, err = s.load(tx, e.Key)
+			return err
+		})
+		if err != nil {
+			return "", err
+		}
+	}
+	if r.Occurrence != e.Occurrence || r.Clear {
+		return "", nil
+	}
+	if e.Sequence < max(r.Sequence, r.Watermark) {
+		return "", ErrStale
+	}
+	if e.Sequence == r.Sequence && r.Hash != hash || e.Sequence == r.Watermark && r.WatermarkHash != hash {
+		return "", ErrConflict
+	}
+	switch r.State {
+	case Pending:
+		if now.Before(r.FirstSeen) || !now.Before(r.Deadline) || !now.Before(r.ValidUntil) || e.Critical && r.FirstSeen.Add(time.Duration(r.Policy.CriticalSeconds)*time.Second).Before(r.Deadline) {
+			return "", nil
+		}
+		r.Event = e
+		r.Hash = hash
+		s.hot[r.Key] = r
+	case Verifying, Unverified:
+		if e.Continuous {
+			return "", nil
+		}
+		s.marks[r.Key] = mark{e.Occurrence, e.Sequence, hash}
+	case Qualified, Accepted:
+		s.marks[r.Key] = mark{e.Occurrence, e.Sequence, hash}
+	default:
+		return "", nil
+	}
+	return r.State, nil
+}

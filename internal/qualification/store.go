@@ -127,6 +127,8 @@ type Delivery struct {
 
 // Store serializes transitions and keeps outbound commands in the same transaction.
 type Store struct {
+	marks map[Key]mark
+
 	db     *bolt.DB
 	path   string
 	limit  int
@@ -168,7 +170,7 @@ func openAt(path string, create bool, limit int, now time.Time) (*Store, error) 
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{db: db, path: path, limit: limit, hot: make(map[Key]Row)}
+	s := &Store{db: db, path: path, limit: limit, marks: make(map[Key]mark), hot: make(map[Key]Row)}
 	err = db.Update(func(tx *bolt.Tx) error {
 		for _, name := range [][]byte{rows, due, queue, audits, activeIndex, quarantine, counts} {
 			if create {
@@ -179,8 +181,11 @@ func openAt(path string, create bool, limit int, now time.Time) (*Store, error) 
 				return ErrInvalid
 			}
 		}
-		return s.restore(tx, now)
+		return nil
 	})
+	if err == nil && !create {
+		err = s.restore(now)
+	}
 	if err != nil {
 		_ = db.Close()
 		return nil, err
@@ -225,6 +230,10 @@ func (s *Store) load(tx *bolt.Tx, k Key) (Row, error) {
 		}
 		if r.Key != k {
 			return r, ErrConflict
+		}
+		if m, ok := s.marks[k]; ok && m.occurrence == r.Occurrence && m.sequence > r.Watermark {
+			r.Watermark = m.sequence
+			r.WatermarkHash = m.hash
 		}
 		if h, ok := s.hot[k]; ok && h.Occurrence == r.Occurrence && r.State == Pending {
 			r = h
@@ -285,6 +294,7 @@ func (s *Store) save(tx *bolt.Tx, old, r Row) error {
 		return err
 	}
 	tx.OnCommit(func() {
+		delete(s.marks, r.Key)
 		if r.State == Pending {
 			s.hot[r.Key] = r
 		} else {
@@ -343,11 +353,8 @@ func (s *Store) Observe(e Event, p Policy, now time.Time) (State, error) {
 		return "", err
 	}
 	hash := sha256.Sum256(raw)
-	if r, ok := s.hot[e.Key]; ok && r.Occurrence == e.Occurrence && e.Sequence > r.Sequence && !e.Clear && (!e.Critical || !r.FirstSeen.Add(time.Duration(r.Policy.CriticalSeconds)*time.Second).Before(r.Deadline)) && !now.Before(r.FirstSeen) && now.Before(r.Deadline) && now.Before(r.ValidUntil) {
-		r.Event = e
-		r.Hash = hash
-		s.hot[e.Key] = r
-		return Pending, nil
+	if state, err := s.renew(e, hash, now); err != nil || state != "" {
+		return state, err
 	}
 	var result State
 	err = s.db.Update(func(tx *bolt.Tx) error {
@@ -364,7 +371,7 @@ func (s *Store) Observe(e Event, p Policy, now time.Time) (State, error) {
 				return ErrStale
 			}
 			if r.State != "" && r.State != Discarded && r.State != Verifying && r.State != Unverified {
-				return ErrConflict
+				return &PriorOccurrence{r.Occurrence, r.State}
 			}
 			r, err = s.admit(e, p, now, hash)
 			if err != nil {
@@ -387,55 +394,12 @@ func (s *Store) Observe(e Event, p Policy, now time.Time) (State, error) {
 				result = r.State
 				return nil
 			}
-			if r.State == Verifying && !now.Before(r.VerifyBy) {
-				r.State = Unverified
-			}
-			if r.State == Unverified {
-				if e.Clear {
-					r.State = Discarded
-					r.Event = e
-					r.Hash = hash
-				} else {
-					if !e.Continuous || e.Sequence <= max(r.Sequence, r.Watermark) {
-						return ErrStale
-					}
-					r, err = s.admit(e, r.Policy, now, hash)
-					if err != nil {
-						return err
-					}
-				}
-				result = r.State
-				return s.save(tx, old, r)
-			}
-			if r.State == Verifying {
+			if r.State == Verifying || r.State == Unverified {
 				if e.Continuous && e.Sequence <= r.Sequence {
 					return ErrStale
 				}
-				if !e.Continuous && !e.Clear {
-					r.Watermark = e.Sequence
-					r.WatermarkHash = hash
-					result = Verifying
-					return s.save(tx, old, r)
-				}
-				if e.Clear {
-					if e.Continuous && (e.ResolvedAt.IsZero() || e.ResolvedAt.Before(r.FirstSeen)) {
-						return ErrInvalid
-					}
-					if e.Continuous && e.ResolvedAt.After(r.Deadline) {
-						if e.ResolvedAt.After(now) {
-							return ErrInvalid
-						}
-						if err := enqueue(tx, &r, r.Deadline, nil); err != nil {
-							return err
-						}
-					} else {
-						r.State = Discarded
-					}
-				} else {
-					if !e.ValidUntil.After(now) {
-						return ErrStale
-					}
 
+				if !e.Clear {
 					r.State = Pending
 					r.Event = e
 				}
@@ -481,6 +445,32 @@ func (s *Store) admit(e Event, p Policy, now time.Time, hash [32]byte) (Row, err
 }
 
 func transition(tx *bolt.Tx, r *Row, e Event, hash [32]byte, now time.Time) error {
+	if e.Clear {
+		if e.Continuous && (e.ResolvedAt.IsZero() || e.ResolvedAt.After(now) || e.ResolvedAt.Before(r.FirstSeen)) {
+			return ErrInvalid
+		}
+		if waiting(r.State) || r.State == Unverified {
+			qualified := e.Continuous && e.ResolvedAt.After(r.Deadline)
+			if !e.Continuous && r.State == Pending {
+				qualified = now.After(r.Deadline) && r.ValidUntil.After(r.Deadline)
+			}
+			if !e.Continuous && r.State != Pending {
+				r.State = Unverified
+			} else if qualified {
+				if err := enqueue(tx, r, r.Deadline, nil); err != nil {
+					return err
+				}
+			} else {
+				r.State = Discarded
+			}
+		}
+		r.Event = e
+		r.Hash = hash
+		if r.State == Qualified || r.State == Accepted {
+			return enqueue(tx, r, now, nil)
+		}
+		return nil
+	}
 	if r.State == Pending && !r.ValidUntil.After(now) && !r.ValidUntil.After(r.Deadline) && !e.Clear {
 		if !e.Continuous {
 			return ErrStale
@@ -493,18 +483,7 @@ func transition(tx *bolt.Tx, r *Row, e Event, hash [32]byte, now time.Time) erro
 	r.Event = e
 	r.Hash = hash
 	switch r.State {
-	case Unverified:
-		if e.Clear {
-			r.State = Discarded
-		}
 	case Pending:
-		if e.Clear {
-			r.State = Discarded
-			return nil
-		}
-		if !e.ValidUntil.After(now) {
-			return ErrStale
-		}
 		if e.Critical {
 			deadline := r.FirstSeen.Add(time.Duration(r.Policy.CriticalSeconds) * time.Second)
 			if deadline.Before(r.Deadline) {
@@ -513,10 +492,6 @@ func transition(tx *bolt.Tx, r *Row, e Event, hash [32]byte, now time.Time) erro
 			if !r.Deadline.After(now) {
 				return enqueue(tx, r, now, nil)
 			}
-		}
-	case Qualified, Accepted:
-		if e.Clear {
-			return enqueue(tx, r, now, nil)
 		}
 	}
 	return nil

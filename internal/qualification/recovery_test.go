@@ -40,8 +40,8 @@ func TestRecoveryExpiry(t *testing.T) {
 	e.ValidUntil = now.Add(time.Minute)
 	state, err := r.Observe(e, policy(), now)
 	require.NoError(t, err)
-	require.Equal(t, Pending, state)
-	require.Equal(t, now, r.rows(t)[0].FirstSeen)
+	require.Equal(t, Qualified, state)
+	require.Equal(t, n, r.deliveries(t)[0].FirstSeen)
 }
 
 func TestRotationAndClock(t *testing.T) {
