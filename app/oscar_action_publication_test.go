@@ -1360,3 +1360,15 @@ func TestFixtureCohortLookupPreservesAdmissionTruth(t *testing.T) {
 		require.Error(t, err)
 	}
 }
+
+// No publication may proceed when recovery has temporarily paused the graph.
+func TestOscarPersistenceRecoveryPausedGraph(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	member := alert.New(model.Alert{Labels: model.LabelSet{"host": "one"}, StartsAt: now, EndsAt: now.Add(time.Hour)}, now, false)
+	actions := &nativeActions{recovery: &recoveryFixture{}}
+	entered := false
+	ok := actions.finalPublication(actions.snapshot(), []*alert.Alert{member}, []ordinaryContact{{}}, map[*alert.Alert]bool{member: true}, entryTransition{ctx: t.Context()}, func() { entered = true })
+	require.False(t, ok)
+	require.False(t, entered)
+}

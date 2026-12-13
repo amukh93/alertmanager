@@ -322,6 +322,9 @@ func (a *nativeActions) currentLocked(g *actionGraph, s *alert.Alert) bool {
 	if a.recovery == nil {
 		return true
 	}
+	if g == nil {
+		return false
+	}
 	epoch, _ := a.recovery.RecoveryState()
 	r := a.residents[residentKey(s.ActionOwner(), s)]
 	return g.published && epoch != 0 && g.epoch == epoch && r != nil && r.source == s && !r.unknown && r.epoch == epoch
