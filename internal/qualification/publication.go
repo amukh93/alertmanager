@@ -211,6 +211,12 @@ func (r *ManagedReceiver) Status() (Receipt, string, error) {
 func (r *ManagedReceiver) Apply(expected int64, id string, sel Selection) (Receipt, error) {
 	r.writer.Lock()
 	defer r.writer.Unlock()
+	return r.applyLocked(expected, id, sel, nil, "", false)
+}
+
+// The local operator and private publisher share the same commit boundary.
+// Only the wire path supplies an independent predecessor and content digest.
+func (r *ManagedReceiver) applyLocked(expected int64, id string, sel Selection, prior *Receipt, digest string, preview bool) (Receipt, error) {
 	old := r.receiver.policy.Load()
 	if old == nil || expected < 0 || expected == math.MaxInt64 {
 		return Receipt{}, ErrConflict
@@ -223,14 +229,20 @@ func (r *ManagedReceiver) Apply(expected int64, id string, sel Selection) (Recei
 	if err != nil {
 		return Receipt{}, err
 	}
-	if rec.Receipt == prev {
+	if prior != nil && (prior.Binding != prev.Binding || digest != rec.Digest) {
+		return Receipt{}, ErrConflict
+	}
+	if !preview && rec.Receipt == prev {
 		return prev, nil
 	}
-	if expected != prev.Revision || id == prev.RequestID {
+	if expected != prev.Revision || id == prev.RequestID || (prior != nil && *prior != prev) {
 		return Receipt{}, ErrConflict
 	}
 	if r.ceiling != "true" && len(sel.Included) > 0 {
 		return Receipt{}, ErrDenied
+	}
+	if preview {
+		return rec.Receipt, nil
 	}
 	err = r.receiver.store.db.Update(func(tx *bolt.Tx) error {
 		b := tx.Bucket(publicationBucket)
