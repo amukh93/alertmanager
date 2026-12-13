@@ -576,7 +576,7 @@ func (s *Store) Advance(now time.Time) error {
 	if now.Year() < 1970 || now.Year() > 2200 {
 		return ErrInvalid
 	}
-	var ready bool
+	var ready, moreDue bool
 	if err := s.db.View(func(tx *bolt.Tx) error {
 		k, _ := tx.Bucket(due).Cursor().First()
 		ready = k != nil && (len(k) < 9 || binary.BigEndian.Uint64(k) <= uint64(now.UnixNano()))
@@ -653,10 +653,16 @@ func (s *Store) Advance(now time.Time) error {
 			}
 		}
 		if k, _ := index.Cursor().First(); k != nil && (len(k) < 9 || binary.BigEndian.Uint64(k) <= uint64(now.UnixNano())) {
-			diagnostic = errors.Join(diagnostic, ErrMoreDue)
+			moreDue = true
 		}
 		return nil
 	})
+	if moreDue {
+		if err == nil && diagnostic == nil {
+			return ErrMoreDue
+		}
+		return errors.Join(err, diagnostic, ErrMoreDue)
+	}
 	return errors.Join(err, diagnostic)
 }
 

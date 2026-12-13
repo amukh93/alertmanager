@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	bolt "go.etcd.io/bbolt"
 )
 
 func released(t *testing.T, s *Store, e Event, n time.Time) Release {
@@ -111,4 +112,34 @@ func TestWorkerRestartRate(t *testing.T) {
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 	}
 	require.Len(t, s.deliveries(t), 1)
+}
+
+func TestDamagedTimerBacklog(t *testing.T) {
+	t.Parallel()
+	s, _, _ := fixture(t)
+	require.NoError(t, s.db.Update(func(tx *bolt.Tx) error {
+		for i := range 129 {
+			if err := tx.Bucket(due).Put([]byte{1, byte(i)}, []byte{1}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	diagnostics := make(chan error, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- s.Run(ctx, func(context.Context, []Delivery) ([]string, error) { return nil, nil }, diagnostics)
+	}()
+	select {
+	case err := <-diagnostics:
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+		require.ErrorIs(t, err, ErrMoreDue)
+		require.ErrorIs(t, err, ErrTimer)
+		require.NotErrorIs(t, err, ErrInvalid)
+	case <-ctx.Done():
+		t.Fatal("missing timer diagnostic")
+	}
 }

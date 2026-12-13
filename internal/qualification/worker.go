@@ -41,8 +41,10 @@ func (s *Store) Run(ctx context.Context, accept Accept, diagnostics chan<- error
 		defer close(done)
 		everySecond(ctx, func() {
 			if err := s.Advance(time.Now()); err != nil {
-				if errors.Is(err, ErrMoreDue) {
+				if err == ErrMoreDue {
 					report(ErrMoreDue)
+				} else if errors.Is(err, ErrMoreDue) {
+					report(errors.Join(ErrTimer, ErrMoreDue))
 				} else {
 					report(ErrTimer)
 				}
