@@ -450,6 +450,8 @@ func (a *App) setup(dial api.ActionDialer) error {
 		ConnectMaxRequestBodyBytes: opts.ConnectMaxRequestBodyBytes,
 		SilenceMutationKey:         opts.SilenceMutationKey,
 		InhibitionKey:              opts.InhibitionKey,
+		PersistenceKey:             opts.PersistenceKey,
+		PersistenceDir:             opts.DataDir,
 		ManagedInhibition:          configCoordinator,
 		ActionOwner:                actionOwner,
 		ManagedOwnerScheme:         opts.ManagedOwnerScheme,

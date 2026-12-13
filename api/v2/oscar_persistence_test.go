@@ -1,0 +1,344 @@
+// Copyright The Prometheus Authors
+// Licensed under the Apache License, Version 2.0.
+
+package v2
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/common/model"
+	"github.com/prometheus/common/promslog"
+	"github.com/stretchr/testify/require"
+
+	"github.com/prometheus/alertmanager/alert"
+	"github.com/prometheus/alertmanager/config"
+	"github.com/prometheus/alertmanager/eventrecorder"
+	"github.com/prometheus/alertmanager/provider/mem"
+)
+
+func persistenceFixture(t *testing.T) (*API, *alert.Alert, *time.Time, *[]persistenceEvent) {
+	t.Helper()
+	now := time.Now().UTC()
+	a := alert.New(model.Alert{Labels: model.LabelSet{"alertname": "CPU", "severity": "major"}, StartsAt: now.Add(-time.Hour), EndsAt: now.Add(3 * time.Hour)}, now, false)
+	p := newPersistence(t.TempDir())
+	api := &API{persistence: p}
+	p.now = func() time.Time { return now }
+	p.term = 1
+	p.verified = true
+	var calls []persistenceEvent
+	p.send = func(_ context.Context, e persistenceEvent) error { calls = append(calls, e); return nil }
+	p.active = &config.PersistenceSet{Revision: 1, Rules: []config.PersistenceRule{
+		{ID: "00000000-0000-4000-8000-000000000001", Name: "CPU", Matchers: []config.ManagedInhibitionMatcher{{Label: "alertname", Operator: "=", Value: "CPU"}}, DurationSeconds: 900, Actions: []string{"ticket", "email"}},
+		{ID: "00000000-0000-4000-8000-000000000002", Name: "CPU ticket", Matchers: []config.ManagedInhibitionMatcher{{Label: "alertname", Operator: "=", Value: "CPU"}}, DurationSeconds: 1800, Actions: []string{"ticket"}},
+	}}
+	require.NoError(t, p.active.Compile())
+	return api, a, &now, &calls
+}
+
+func TestPersistenceAdmissionBeforeCallbackAC1AC2(t *testing.T) {
+	t.Parallel()
+	for _, source := range []string{"direct", "managed"} {
+		t.Run(source, func(t *testing.T) {
+			api, a, now, calls := persistenceFixture(t)
+			if source == "managed" {
+				a.ManagedMember = alert.ManagedMembership{Episode: "example", Generation: 1}
+			}
+			complete, err := api.persistence.begin(t.Context(), a)
+			require.NoError(t, err)
+			require.Len(t, *calls, 1)
+			require.Equal(t, "reserve", (*calls)[0].Operation)
+			require.NoError(t, complete.Complete(a))
+			require.Equal(t, "commit", (*calls)[1].Operation)
+			require.Equal(t, source, (*calls)[1].Source)
+			pending, unknown := api.persistenceControls(a, *now)
+			require.False(t, unknown)
+			require.Len(t, pending, 2)
+			require.Equal(t, now.Add(900*time.Second), pending[0].EligibleAt)
+			require.Equal(t, now.Add(1800*time.Second), pending[1].EligibleAt)
+			api.persistence.active = &config.PersistenceSet{Revision: 2}
+			*now = now.Add(15 * time.Minute)
+			a.ManagedMember.Generation++
+			complete, err = api.persistence.begin(t.Context(), a)
+			require.NoError(t, err)
+			require.NoError(t, complete.Complete(a))
+			due, _ := api.persistenceControls(a, *now)
+			require.Equal(t, pending[1:], due)
+			a.EndsAt = *now
+			a.ManagedMember.Generation++
+			complete, err = api.persistence.begin(t.Context(), a)
+			require.NoError(t, err)
+			require.NoError(t, complete.Complete(a))
+			require.True(t, (*calls)[5].Resolved)
+			due, _ = api.persistenceControls(a, *now)
+			require.Empty(t, due)
+		})
+	}
+}
+
+func TestPersistenceCheckAC3AC4(t *testing.T) {
+	t.Parallel()
+	api, a, now, _ := persistenceFixture(t)
+	p := api.persistence
+	p.current = func(model.Fingerprint) (*alert.Alert, error) { return a, nil }
+	muted := false
+	p.restrictions = func(context.Context, *alert.Alert) (bool, bool, error) { return muted, false, nil }
+	receipt, err := p.begin(t.Context(), a)
+	require.NoError(t, err)
+	require.NoError(t, receipt.Accept(a))
+	require.NoError(t, receipt.Complete(a))
+	e := p.records[identity(a)]
+	check := persistenceCheck{Fingerprint: e.Fingerprint, StartsAt: e.StartsAt, Source: e.Source, Generation: e.Generation, Incarnation: e.Incarnation, Term: e.Term, Revision: e.Persistence.Revision, Digest: e.Persistence.Digest}
+	*now = now.Add(15 * time.Minute)
+	result, err := api.checkPersistence(t.Context(), check)
+	require.NoError(t, err)
+	require.Equal(t, []string{"email"}, result.Eligible)
+	muted = true
+	result, err = api.checkPersistence(t.Context(), check)
+	require.NoError(t, err)
+	require.Empty(t, result.Eligible)
+	check.Term++
+	_, err = api.checkPersistence(t.Context(), check)
+	require.ErrorIs(t, err, errStale)
+}
+
+func TestPersistenceCriticalAC3(t *testing.T) {
+	t.Parallel()
+	api, a, now, _ := persistenceFixture(t)
+	r := api.persistence.active.Rules[1]
+	r.Matchers = append(r.Matchers, config.ManagedInhibitionMatcher{Label: "severity", Operator: "=", Value: "critical"})
+	r.CriticalConfirmed = true
+	api.persistence.active.Rules[1] = r
+	require.NoError(t, api.persistence.active.Compile())
+	a.ManagedMember = alert.ManagedMembership{Episode: "owner", Generation: 1}
+	receipt, err := api.persistence.begin(t.Context(), a)
+	require.NoError(t, err)
+	require.NoError(t, receipt.Complete(a))
+	*now = now.Add(2 * time.Minute)
+	a.Labels["severity"] = "critical"
+	a.ManagedMember.Generation++
+	receipt, err = api.persistence.begin(t.Context(), a)
+	require.NoError(t, err)
+	require.NoError(t, receipt.Complete(a))
+	pending, unknown := api.persistenceControls(a, *now)
+	require.False(t, unknown)
+	require.Len(t, pending, 1)
+	require.Equal(t, "ticket", pending[0].Action)
+	require.Equal(t, now.Add(28*time.Minute), pending[0].EligibleAt)
+}
+
+func TestPersistenceCutoverAC1(t *testing.T) {
+	t.Parallel()
+	api, a, _, calls := persistenceFixture(t)
+	p := api.persistence
+	dir := p.dir
+	set := p.active
+	p.active = &config.PersistenceSet{Rules: []config.PersistenceRule{}}
+	require.NoError(t, p.active.Compile())
+	receipt, err := p.begin(t.Context(), a)
+	require.NoError(t, err)
+	require.NoError(t, receipt.Complete(a))
+	c := config.NewCoordinator("", prometheus.NewRegistry(), promslog.NewNopLogger())
+	require.NoError(t, c.EnableManagedInhibition(filepath.Join(dir, "inhibition.json"), "test"))
+	c.Subscribe(func(*config.Config) error { return nil })
+	base, err := config.Load("route:\n  receiver: good\nreceivers:\n- name: good\n")
+	require.NoError(t, err)
+	require.NoError(t, c.ApplyConfig(base))
+	etag := p.etag()
+	require.NoError(t, p.publish(c, etag, set))
+	require.ErrorIs(t, p.publish(c, etag, set), errStale)
+	restored := newPersistence(dir)
+	require.NoError(t, restored.load())
+	require.False(t, restored.verified)
+	require.Equal(t, int64(1), restored.active.Revision)
+	receipt, err = restored.begin(t.Context(), a)
+	require.NoError(t, err)
+	require.NoError(t, receipt.Complete(a))
+	require.Empty(t, *calls)
+	require.Empty(t, restored.records[identity(a)].ReceiptID)
+}
+
+func TestPersistenceWireAC3(t *testing.T) {
+	t.Parallel()
+	api, a, now, calls := persistenceFixture(t)
+	*now = time.Date(2026, 12, 12, 10, 0, 0, 100, time.UTC)
+	a.StartsAt = now.Add(-time.Hour)
+	a.EndsAt = now.Add(2 * time.Hour)
+	p := api.persistence
+	p.current = func(model.Fingerprint) (*alert.Alert, error) { return a, nil }
+	p.restrictions = func(context.Context, *alert.Alert) (bool, bool, error) { return false, false, nil }
+	receipt, err := p.begin(t.Context(), a)
+	require.NoError(t, err)
+	require.NoError(t, receipt.Accept(a))
+	require.NoError(t, receipt.Complete(a))
+	e := p.records[identity(a)]
+	check := persistenceCheck{Fingerprint: e.Fingerprint, StartsAt: e.StartsAt, Source: e.Source, Generation: e.Generation, Incarnation: e.Incarnation, Term: e.Term, Revision: e.Persistence.Revision, Digest: e.Persistence.Digest}
+	*now = now.Add(15 * time.Minute)
+	result, err := api.checkPersistence(t.Context(), check)
+	require.NoError(t, err)
+	for i := range *calls {
+		(*calls)[i].ReceiptID = "00000000-0000-4000-8000-000000000011"
+		(*calls)[i].Incarnation = "00000000-0000-4000-8000-000000000012"
+	}
+	check.Incarnation = (*calls)[0].Incarnation
+	actual, err := json.MarshalIndent(map[string]any{"events": *calls, "check": check, "result": result}, "", "  ")
+	require.NoError(t, err)
+	const path = "testdata/oscar-persistence.json"
+	expected, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.JSONEq(t, string(expected), string(actual))
+}
+
+func TestPersistenceOwnerCrashAC2AC4(t *testing.T) {
+	t.Parallel()
+	for _, phase := range []string{"reserve", "commit", "cancel"} {
+		t.Run(phase, func(t *testing.T) {
+			api, a, _, calls := persistenceFixture(t)
+			p := api.persistence
+			receipt, err := p.begin(t.Context(), a)
+			require.NoError(t, err)
+			if phase == "commit" {
+				require.NoError(t, receipt.Accept(a))
+			}
+			if phase == "cancel" {
+				p.send = func(context.Context, persistenceEvent) error { return errUnverified }
+				require.Error(t, receipt.Complete(nil))
+			}
+			reserved := (*calls)[0]
+			reserved.Term = 2
+			restored := newPersistence(p.dir)
+			var sent []string
+			restored.send = func(ctx context.Context, event persistenceEvent) error {
+				require.Equal(t, int64(2), event.Term)
+				require.Equal(t, reserved.ReceiptID, event.ReceiptID)
+				sent = append(sent, event.Operation)
+				return nil
+			}
+			store, err := mem.NewAlerts(t.Context(), time.Minute, 0, nil, promslog.NewNopLogger(), eventrecorder.NopRecorder(), prometheus.NewRegistry(), nil)
+			require.NoError(t, err)
+			t.Cleanup(store.Close)
+			restored.current = store.Get
+			client := managedTestClient(t, "http", "")
+			client.http.Transport = ownerTransport(func(r *http.Request) (*http.Response, error) {
+				require.Equal(t, "Bearer "+client.token, r.Header.Get("Authorization"))
+				data, err := json.Marshal(map[string]any{"accepted": true, "term": 2, "reservations": []persistenceEvent{reserved}})
+				require.NoError(t, err)
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(data))}, nil
+			})
+			replacement := &API{alerts: store, persistence: restored, managedOwner: &managedOwner{client: client}}
+			require.NoError(t, replacement.syncPersistence(t.Context(), 1, 1))
+			_, err = store.Get(a.Fingerprint())
+			if phase == "commit" {
+				require.NoError(t, err)
+				require.Equal(t, []string{"reserve", "commit"}, sent)
+			} else {
+				require.Error(t, err)
+				require.Equal(t, []string{"cancel"}, sent)
+			}
+			require.ErrorIs(t, replacement.syncPersistence(t.Context(), 1, 3), errUnverified)
+			require.Zero(t, restored.term)
+		})
+	}
+}
+
+func TestPersistenceLiveHTTPAC1(t *testing.T) {
+	api, a, _, _ := persistenceFixture(t)
+	p := api.persistence
+	target := p.active
+	p.active = &config.PersistenceSet{Rules: []config.PersistenceRule{}}
+	require.NoError(t, p.active.Compile())
+	key := strings.Repeat("p", 48)
+	callback := []byte(strings.Repeat("c", 48))
+	file := filepath.Join(p.dir, "callback")
+	require.NoError(t, os.WriteFile(file, callback, 0600))
+	client := managedTestClient(t, "http", "")
+	api.managedOwner = &managedOwner{client: client}
+	api.managedOwner.ready.Store(true)
+	api.conversionCallbackKey = callback
+	cfg, err := config.Load("route:\n  receiver: good\nreceivers:\n- name: good\n  webhook_configs:\n  - url: http://alertmanager-middleware:9400/api/v1/internal/fingerprint-conversion/alerts\n    send_resolved: true\n    http_config:\n      follow_redirects: false\n      authorization:\n        type: Bearer\n        credentials_file: " + file + "\n")
+	require.NoError(t, err)
+	api.alertmanagerConfig = cfg
+	c := config.NewCoordinator("", prometheus.NewRegistry(), promslog.NewNopLogger())
+	require.NoError(t, c.EnableManagedInhibition(filepath.Join(p.dir, "inhibition.json"), "test"))
+	c.Subscribe(func(*config.Config) error { return nil })
+	require.NoError(t, c.ApplyConfig(cfg))
+	handler := api.persistenceRoutes(http.NotFoundHandler(), c, []byte(key))
+	request := func(method, op, k, etag string, body any) int {
+		data, err := json.Marshal(body)
+		require.NoError(t, err)
+		r := httptest.NewRequest(method, persistencePrefix+op, bytes.NewReader(data))
+		r.Header.Set(oscarInhibitionHeader, k)
+		r.Header.Set("If-Match", etag)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w.Code
+	}
+	require.Equal(t, 403, request("GET", "status", "", "", nil))
+	require.Equal(t, 200, request("POST", "validate", key, "", target))
+	require.Empty(t, p.active.Match(a.Labels))
+	prev := p.etag()
+	require.Equal(t, 200, request("PUT", "rules", key, prev, target))
+	require.Equal(t, 412, request("PUT", "rules", key, prev, target))
+	require.Len(t, p.active.Match(a.Labels), 2)
+	require.Error(t, api.ValidatePersistenceConfig(&config.Config{}))
+}
+
+func TestPersistenceRefireAndStaleClearAC2(t *testing.T) {
+	t.Parallel()
+	api, a, now, _ := persistenceFixture(t)
+	p := api.persistence
+	admit := func(a *alert.Alert) {
+		receipt, err := p.begin(t.Context(), a)
+		require.NoError(t, err)
+		require.NoError(t, receipt.Accept(a))
+		require.NoError(t, receipt.Complete(a))
+	}
+	admit(a)
+	first := p.records[identity(a)]
+	stale := *a
+	*now = now.Add(time.Minute)
+	stale.EndsAt = *now
+	admit(&stale)
+	*now = now.Add(time.Nanosecond)
+	refire := *a
+	refire.StartsAt = *now
+	admit(&refire)
+	second := p.records[identity(a)]
+	require.NotEqual(t, first.Incarnation, second.Incarnation)
+	require.Equal(t, *now, second.Persistence.AdmittedAt)
+	_, err := p.begin(t.Context(), &stale)
+	require.ErrorIs(t, err, errStale)
+	require.Equal(t, second.Incarnation, p.records[identity(a)].Incarnation)
+}
+
+func TestPersistenceOutageAC4(t *testing.T) {
+	t.Parallel()
+	api, a, now, _ := persistenceFixture(t)
+	p := api.persistence
+	p.send = func(context.Context, persistenceEvent) error { return errUnverified }
+	receipt, err := p.begin(t.Context(), a)
+	require.NoError(t, err)
+	require.False(t, receipt.Ready())
+	require.NoError(t, receipt.Accept(a))
+	require.ErrorIs(t, receipt.Complete(a), errUnverified)
+	require.False(t, receipt.Ready())
+	_, unknown := api.persistenceControls(a, *now)
+	require.True(t, unknown)
+	unrelated := alert.New(model.Alert{Labels: model.LabelSet{"alertname": "Other"}, StartsAt: a.StartsAt, EndsAt: a.EndsAt}, *now, false)
+	receipt, err = p.begin(t.Context(), unrelated)
+	require.NoError(t, err)
+	require.Nil(t, receipt.Ready)
+	require.NoError(t, receipt.Complete(unrelated))
+	_, unknown = api.persistenceControls(unrelated, *now)
+	require.False(t, unknown)
+}

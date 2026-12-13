@@ -85,6 +85,7 @@ type Options struct {
 	ConnectMaxRequestBodyBytes   int64
 	SilenceMutationKey           []byte
 	InhibitionKey                []byte
+	PersistenceKey               []byte
 	InhibitionObservations       bool
 	InhibitionObservationURL     string
 	InhibitionObservationKeyFile string

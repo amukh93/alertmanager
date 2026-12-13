@@ -256,6 +256,7 @@ func (pb *PipelineBuilder) New(
 	rs := make(RoutingStage, len(receivers))
 
 	ms := NewClusterGossipSettleStage(peer)
+	confirmed := StageFunc(persistenceStage)
 	is := NewMuteStage(inhibitor, pb.metrics)
 	tas := NewTimeActiveStage(intervener, pb.metrics)
 	tms := NewTimeMuteStage(intervener, pb.metrics)
@@ -264,15 +265,36 @@ func (pb *PipelineBuilder) New(
 	for name := range receivers {
 		st := createReceiverStage(name, receivers[name], wait, notificationLog, pb.metrics, pb.recorder, pb.ff)
 		if pb.ff.EnableMutedAlertsInNflog() {
-			rs[name] = MutedMultiStage{ms, is, tas, tms, ss, st}
+			rs[name] = MutedMultiStage{ms, confirmed, is, tas, tms, ss, st}
 			continue
 		}
-		rs[name] = MultiStage{ms, is, tas, tms, ss, st}
+		rs[name] = MultiStage{ms, confirmed, is, tas, tms, ss, st}
 	}
 
 	pb.metrics.InitializeFor(receivers)
 
 	return rs
+}
+
+// Filter unconfirmed members before deduplication, preserving unrelated traffic.
+func persistenceStage(ctx context.Context, _ *slog.Logger, alerts ...*alert.Alert) (context.Context, []*alert.Alert, error) {
+	var out []*alert.Alert
+	for i, a := range alerts {
+		if ready := a.ProviderSource().PersistenceReady; ready != nil && !ready() {
+			if out == nil {
+				out = make([]*alert.Alert, i, len(alerts))
+				copy(out, alerts[:i])
+			}
+			continue
+		}
+		if out != nil {
+			out = append(out, a)
+		}
+	}
+	if out == nil {
+		return ctx, alerts, nil
+	}
+	return ctx, out, nil
 }
 
 // createReceiverStage creates a pipeline of stages for a receiver.

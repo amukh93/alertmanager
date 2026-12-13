@@ -14,6 +14,7 @@ module Data.OscarAlertPage exposing (OscarAlertPage, decoder, encoder)
 
 import Data.GettableAlert as GettableAlert exposing (GettableAlert)
 import Data.OscarAlertTiming as OscarAlertTiming exposing (OscarAlertTiming)
+import Data.OscarDeliveryControls as OscarDeliveryControls exposing (OscarDeliveryControls)
 import Dict exposing (Dict)
 import Json.Decode as Decode exposing (Decoder)
 import Json.Decode.Pipeline exposing (optional, required)
@@ -26,6 +27,7 @@ type alias OscarAlertPage =
     , totalRecords : Int
     , totalPages : Int
     , timingByFingerprint : Dict String OscarAlertTiming
+    , deliveryControlsByFingerprint : Maybe (Dict String OscarDeliveryControls)
     , sourceSeverityByFingerprint : Maybe (Dict String String)
     }
 
@@ -38,6 +40,7 @@ decoder =
         |> required "total_records" Decode.int
         |> required "total_pages" Decode.int
         |> required "timing_by_fingerprint" (Decode.dict OscarAlertTiming.decoder)
+        |> optional "delivery_controls_by_fingerprint" (Decode.nullable (Decode.dict OscarDeliveryControls.decoder)) Nothing
         |> optional "source_severity_by_fingerprint" (Decode.nullable (Decode.dict Decode.string)) Nothing
 
 
@@ -49,5 +52,6 @@ encoder model =
         , ( "total_records", Encode.int model.totalRecords )
         , ( "total_pages", Encode.int model.totalPages )
         , ( "timing_by_fingerprint", Encode.dict identity OscarAlertTiming.encoder model.timingByFingerprint )
+        , ( "delivery_controls_by_fingerprint", Maybe.withDefault Encode.null (Maybe.map (Encode.dict identity OscarDeliveryControls.encoder) model.deliveryControlsByFingerprint) )
         , ( "source_severity_by_fingerprint", Maybe.withDefault Encode.null (Maybe.map (Encode.dict identity Encode.string) model.sourceSeverityByFingerprint) )
         ]

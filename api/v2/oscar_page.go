@@ -300,7 +300,7 @@ done:
 	}
 	start := (page - 1) * per
 	records := models.GettableAlerts{}
-	controls := map[string]any{}
+	controls := map[string]models.OscarDeliveryControls{}
 	sourceSeverityByFingerprint := map[string]string{}
 	selected := []pageCandidate{}
 	if start < len(h.rows) {
@@ -328,7 +328,12 @@ done:
 			if len(filters) == 0 {
 				c.controls = api.pageControls(c.a, c.status, now)
 			}
-			controls[c.fingerprint] = c.controls
+			e := c.controls
+			pending := make([]*models.OscarPendingAction, len(e.Pending))
+			for i, a := range e.Pending {
+				pending[i] = &models.OscarPendingAction{Action: &a.Action, AdmittedAt: new(a.AdmittedAt.Format(time.RFC3339Nano)), EligibleAt: new(a.EligibleAt.Format(time.RFC3339Nano)), Revision: &a.Revision, RuleIds: a.RuleIDs}
+			}
+			controls[c.fingerprint] = models.OscarDeliveryControls{ServerTime: new(e.ServerTime.Format(time.RFC3339Nano)), Silenced: &e.Silenced, Inhibited: &e.Inhibited, Unknown: &e.Unknown, Pending: pending}
 			records = append(records, record)
 			source := strings.ToLower(string(c.a.ProviderSource().Labels["severity"]))
 			effective := strings.ToLower(string(c.a.Labels["severity"]))

@@ -1730,7 +1730,7 @@ func init() {
           "description": "Independent silenced, inhibited and unknown flags, pending actions and server_time for each selected fingerprint.",
           "type": "object",
           "additionalProperties": {
-            "type": "object"
+            "$ref": "#/definitions/oscarDeliveryControls"
           }
         },
         "records": {
@@ -1846,6 +1846,36 @@ func init() {
         }
       },
       "additionalProperties": false
+    },
+    "oscarDeliveryControls": {
+      "type": "object",
+      "required": [
+        "silenced",
+        "inhibited",
+        "unknown",
+        "server_time",
+        "pending"
+      ],
+      "properties": {
+        "inhibited": {
+          "type": "boolean"
+        },
+        "pending": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/oscarPendingAction"
+          }
+        },
+        "server_time": {
+          "type": "string"
+        },
+        "silenced": {
+          "type": "boolean"
+        },
+        "unknown": {
+          "type": "boolean"
+        }
+      }
     },
     "oscarDispatchTarget": {
       "type": "object",
@@ -2197,6 +2227,37 @@ func init() {
       },
       "additionalProperties": false,
       "x-elm-omit-absent": "logicOperator"
+    },
+    "oscarPendingAction": {
+      "type": "object",
+      "required": [
+        "action",
+        "revision",
+        "rule_ids",
+        "admitted_at",
+        "eligible_at"
+      ],
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "admitted_at": {
+          "type": "string"
+        },
+        "eligible_at": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "rule_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
     },
     "oscarPolicyBinding": {
       "type": "object",
@@ -4587,7 +4648,7 @@ func init() {
           "description": "Independent silenced, inhibited and unknown flags, pending actions and server_time for each selected fingerprint.",
           "type": "object",
           "additionalProperties": {
-            "type": "object"
+            "$ref": "#/definitions/oscarDeliveryControls"
           }
         },
         "records": {
@@ -4704,6 +4765,36 @@ func init() {
         }
       },
       "additionalProperties": false
+    },
+    "oscarDeliveryControls": {
+      "type": "object",
+      "required": [
+        "silenced",
+        "inhibited",
+        "unknown",
+        "server_time",
+        "pending"
+      ],
+      "properties": {
+        "inhibited": {
+          "type": "boolean"
+        },
+        "pending": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/oscarPendingAction"
+          }
+        },
+        "server_time": {
+          "type": "string"
+        },
+        "silenced": {
+          "type": "boolean"
+        },
+        "unknown": {
+          "type": "boolean"
+        }
+      }
     },
     "oscarDispatchTarget": {
       "type": "object",
@@ -5024,6 +5115,37 @@ func init() {
       },
       "additionalProperties": false,
       "x-elm-omit-absent": "logicOperator"
+    },
+    "oscarPendingAction": {
+      "type": "object",
+      "required": [
+        "action",
+        "revision",
+        "rule_ids",
+        "admitted_at",
+        "eligible_at"
+      ],
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "admitted_at": {
+          "type": "string"
+        },
+        "eligible_at": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "rule_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
     },
     "oscarPolicyBinding": {
       "type": "object",

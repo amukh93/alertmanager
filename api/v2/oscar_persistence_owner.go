@@ -1,0 +1,317 @@
+// Copyright The Prometheus Authors
+// Licensed under the Apache License, Version 2.0.
+
+package v2
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/prometheus/alertmanager/alert"
+	"github.com/prometheus/alertmanager/config"
+	"github.com/prometheus/alertmanager/provider"
+)
+
+type persistenceRestore struct{}
+
+// ConfigurePersistence installs a separate publisher without loading managed inhibition.
+func (api *API) ConfigurePersistence(c *config.Coordinator, dir string, key []byte, forbidden ...[]byte) error {
+	if len(key) == 0 {
+		return nil
+	}
+	if len(key) < 32 || c == nil || dir == "" {
+		return errors.New("invalid persistence configuration")
+	}
+	for _, other := range forbidden {
+		if string(key) == string(other) {
+			return errors.New("persistence credential reused")
+		}
+	}
+	p := newPersistence(dir)
+	if err := p.load(); err != nil {
+		p.broken = true
+		api.logger.Error("Native persistence overlay unavailable", "err", err)
+	}
+	api.persistence = p
+	api.persistenceKey = key
+	api.Handler = api.persistenceRoutes(api.Handler, c, key)
+	return nil
+}
+
+func (api *API) installPersistence() error {
+	store, ok := api.alerts.(interface {
+		SetPersistence(provider.PersistenceAdmission, func(*alert.Alert))
+	})
+	o := api.managedOwner
+	p := api.persistence
+	if p == nil {
+		return nil
+	}
+	if !ok || o == nil || string(api.persistenceKey) == o.client.token {
+		return errors.New("persistence requires a distinct managed owner")
+	}
+	p.restrictions = api.restrictions
+	p.current = api.alerts.Get
+	p.send = func(ctx context.Context, e persistenceEvent) error {
+		var ack struct{ Accepted bool }
+		if err := o.client.call(ctx, "persistence", e, &ack); err != nil || !ack.Accepted {
+			api.logger.Error("Native persistence handoff unavailable", "operation", e.Operation, "admitted_at", e.Persistence.AdmittedAt)
+			p.debt.Store(true)
+			return errUnverified
+		}
+		return nil
+	}
+
+	store.SetPersistence(func(ctx context.Context, a *alert.Alert) (provider.PersistenceReceipt, error) {
+		if ctx.Value(persistenceRestore{}) != nil {
+			key := identity(a)
+			p.mu.RLock()
+			e := p.records[key]
+			p.mu.RUnlock()
+			if e.ReceiptID != "" {
+				return provider.PersistenceReceipt{Ready: p.guard(key, e.Incarnation)}, nil
+			}
+			return provider.PersistenceReceipt{}, nil
+		}
+		return p.begin(ctx, a)
+	}, api.persistenceExpired)
+	o.persistence.Store(api)
+	return nil
+}
+
+func (api *API) wakePersistence() {
+	if p := api.persistence; p != nil {
+		select {
+		case p.wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (api *API) persistenceExpired(a *alert.Alert) {
+	p := api.persistence
+	key := identity(a)
+	p.mu.RLock()
+	e, ok := p.records[key]
+	p.mu.RUnlock()
+	if !ok || !e.StartsAt.Equal(a.StartsAt) || e.Fingerprint != a.Fingerprint().String() {
+		return
+	}
+	if !e.Resolved && e.ReceiptID != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		ended := *a
+		ended.EndsAt = p.now()
+		if ended.ManagedMember.Episode != "" {
+			ended.ManagedMember.Generation = e.Generation + 1
+		}
+		receipt, err := p.begin(ctx, &ended)
+		if err == nil {
+			err = receipt.Accept(&ended)
+		}
+		if err == nil {
+			err = receipt.Complete(&ended)
+		} else if receipt.Complete != nil {
+			_ = receipt.Complete(nil)
+		}
+		if err != nil {
+			api.logger.Error("Native persistence recovery requires reconciliation", "err", err)
+			return
+		}
+	}
+	p.mu.Lock()
+	current := p.records[key]
+	if !p.inflight[key] && current.StartsAt.Equal(a.StartsAt) && current.Fingerprint == e.Fingerprint && (current.Resolved || current.ReceiptID == "") {
+		delete(p.records, key)
+		p.serial++
+	}
+	p.mu.Unlock()
+}
+
+// The managed owner loop is the sole term acquirer and journal replayer.
+func (api *API) syncPersistence(ctx context.Context, version int, ownerTerm int64) error {
+	p := api.persistence
+	p.mu.Lock()
+	if version != 1 || p.claimed > 0 && ownerTerm != p.claimed {
+		p.term = 0
+		claimed := p.claimed
+		p.mu.Unlock()
+		if version != 1 && claimed == 0 {
+			return nil
+		}
+		return errUnverified
+	}
+	term := p.claimed
+	p.mu.Unlock()
+	if term == 0 || p.debt.Swap(false) {
+		if err := api.recoverPersistence(ctx, term); err != nil {
+			p.mu.Lock()
+			p.term = 0
+			p.mu.Unlock()
+			p.debt.Store(true)
+			return err
+		}
+	}
+	p.mu.Lock()
+	p.term = p.claimed
+	term = p.term
+	p.mu.Unlock()
+	select {
+	case <-p.wake:
+		var ack struct{ Accepted bool }
+		if err := api.managedOwner.client.call(ctx, "persistence", map[string]any{"operation": "wake", "term": term}, &ack); err != nil || !ack.Accepted {
+			api.wakePersistence()
+			return errUnverified
+		}
+	default:
+	}
+	return nil
+}
+
+func (api *API) recoverPersistence(ctx context.Context, term int64) error {
+	p := api.persistence
+	cursor := ""
+	for {
+		var page struct {
+			Accepted              bool
+			Term                  int64
+			Cursor                string
+			Records, Reservations []persistenceEvent
+		}
+		if err := api.managedOwner.client.call(ctx, "persistence", map[string]any{"operation": "recover", "term": term, "cursor": cursor}, &page); err != nil {
+			return err
+		}
+		if !page.Accepted || page.Term < 1 || term != 0 && page.Term != term || len(page.Records)+len(page.Reservations) > 100 || page.Cursor != "" && page.Cursor <= cursor {
+			return errUnverified
+		}
+		term = page.Term
+		p.mu.Lock()
+		p.claimed = term
+		p.mu.Unlock()
+		for _, event := range page.Records {
+			event.Operation = "commit"
+			if err := api.restorePersistence(ctx, event); err != nil {
+				return err
+			}
+		}
+		for _, event := range page.Reservations {
+			if !managedUUID.MatchString(event.ReceiptID) {
+				return errUnverified
+			}
+			if _, err := os.Stat(p.receiptPath(event)); err != nil {
+				// A new owner cannot infer acceptance or refusal from missing local evidence.
+				return errUnverified
+			}
+		}
+		cursor = page.Cursor
+		if cursor == "" {
+			break
+		}
+	}
+	names, err := filepath.Glob(filepath.Join(p.dir, "persistence-*.json"))
+	if err != nil {
+		return err
+	}
+	for i, name := range names {
+		if i >= 100 {
+			p.debt.Store(true)
+			break
+		}
+		data, err := os.ReadFile(name)
+		if err != nil {
+			return err
+		}
+		var e persistenceEvent
+		if json.Unmarshal(data, &e) != nil || !managedUUID.MatchString(e.ReceiptID) || name != p.receiptPath(e) {
+			return errUnverified
+		}
+		key := e.Fingerprint
+		if e.Source == "managed" {
+			key = e.EpisodeKey
+		}
+		p.mu.RLock()
+		busy := p.inflight[key]
+		p.mu.RUnlock()
+		if busy {
+			p.debt.Store(true)
+			continue
+		}
+		e.Term = term
+		switch e.Operation {
+		case "reserve", "cancel":
+			e.Operation = "cancel"
+		case "commit":
+			reserve := e
+			reserve.Operation = "reserve"
+			if err := p.send(ctx, reserve); err != nil {
+				return err
+			}
+		default:
+			return errUnverified
+		}
+		if err := p.send(ctx, e); err != nil {
+			return err
+		}
+		if e.Operation == "commit" {
+			if err := api.restorePersistence(ctx, e); err != nil {
+				return err
+			}
+		}
+		if err := os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+func (api *API) restorePersistence(ctx context.Context, e persistenceEvent) error {
+	p := api.persistence
+	if !managedUUID.MatchString(e.Incarnation) || !managedUUID.MatchString(e.ReceiptID) || e.Generation < 1 || e.Fingerprint != e.Alert.Fingerprint().String() || !e.StartsAt.Equal(e.Alert.StartsAt) {
+		return errUnverified
+	}
+	set := config.PersistenceSet{Revision: e.Persistence.Revision, Rules: e.Persistence.Rules}
+	if len(set.Rules) > 0 {
+		if err := set.Compile(); err != nil {
+			return err
+		}
+		e.Persistence.Rules = set.Rules
+	}
+	key := e.Fingerprint
+	if e.Source == "managed" {
+		key = e.EpisodeKey
+	}
+	p.mu.Lock()
+	old := p.records[key]
+	if p.inflight[key] || old.Incarnation == e.Incarnation && old.Generation > e.Generation {
+		p.mu.Unlock()
+		return errUnverified
+	}
+	if old.Fingerprint == "" && len(p.records) >= 65536 {
+		p.mu.Unlock()
+		return errUnverified
+	}
+	p.records[key] = e
+	p.serial++
+	p.mu.Unlock()
+	if e.Source == "direct" && !e.Resolved {
+		if current, err := p.current(e.Alert.Fingerprint()); err == nil {
+			if !current.StartsAt.Equal(e.StartsAt) {
+				return errUnverified
+			}
+			return nil
+		}
+		a := alert.New(e.Alert, p.now(), false)
+		if err := api.alerts.Put(context.WithValue(ctx, persistenceRestore{}, true), a); err != nil {
+			return err
+		}
+		current, err := p.current(a.Fingerprint())
+		if err != nil || !current.StartsAt.Equal(e.StartsAt) {
+			return errUnverified
+		}
+	}
+	return nil
+}

@@ -39,7 +39,7 @@ type OscarAlertPage struct {
 	ContractVersion *int64 `json:"contract_version"`
 
 	// Independent silenced, inhibited and unknown flags, pending actions and server_time for each selected fingerprint.
-	DeliveryControlsByFingerprint map[string]any `json:"delivery_controls_by_fingerprint,omitempty"`
+	DeliveryControlsByFingerprint map[string]OscarDeliveryControls `json:"delivery_controls_by_fingerprint,omitempty"`
 
 	// records
 	// Required: true
@@ -69,6 +69,10 @@ func (m *OscarAlertPage) Validate(formats strfmt.Registry) error {
 		res = append(res, err)
 	}
 
+	if err := m.validateDeliveryControlsByFingerprint(formats); err != nil {
+		res = append(res, err)
+	}
+
 	if err := m.validateRecords(formats); err != nil {
 		res = append(res, err)
 	}
@@ -95,6 +99,36 @@ func (m *OscarAlertPage) validateContractVersion(formats strfmt.Registry) error 
 
 	if err := validate.Required("contract_version", "body", m.ContractVersion); err != nil {
 		return err
+	}
+
+	return nil
+}
+
+func (m *OscarAlertPage) validateDeliveryControlsByFingerprint(formats strfmt.Registry) error {
+	if swag.IsZero(m.DeliveryControlsByFingerprint) { // not required
+		return nil
+	}
+
+	for k := range m.DeliveryControlsByFingerprint {
+
+		if err := validate.Required("delivery_controls_by_fingerprint"+"."+k, "body", m.DeliveryControlsByFingerprint[k]); err != nil {
+			return err
+		}
+		if val, ok := m.DeliveryControlsByFingerprint[k]; ok {
+			if err := val.Validate(formats); err != nil {
+				ve := new(errors.Validation)
+				if stderrors.As(err, &ve) {
+					return ve.ValidateName("delivery_controls_by_fingerprint" + "." + k)
+				}
+				ce := new(errors.CompositeError)
+				if stderrors.As(err, &ce) {
+					return ce.ValidateName("delivery_controls_by_fingerprint" + "." + k)
+				}
+
+				return err
+			}
+		}
+
 	}
 
 	return nil
@@ -175,6 +209,10 @@ func (m *OscarAlertPage) validateTotalRecords(formats strfmt.Registry) error {
 func (m *OscarAlertPage) ContextValidate(ctx context.Context, formats strfmt.Registry) error {
 	var res []error
 
+	if err := m.contextValidateDeliveryControlsByFingerprint(ctx, formats); err != nil {
+		res = append(res, err)
+	}
+
 	if err := m.contextValidateRecords(ctx, formats); err != nil {
 		res = append(res, err)
 	}
@@ -186,6 +224,21 @@ func (m *OscarAlertPage) ContextValidate(ctx context.Context, formats strfmt.Reg
 	if len(res) > 0 {
 		return errors.CompositeValidationError(res...)
 	}
+	return nil
+}
+
+func (m *OscarAlertPage) contextValidateDeliveryControlsByFingerprint(ctx context.Context, formats strfmt.Registry) error {
+
+	for k := range m.DeliveryControlsByFingerprint {
+
+		if val, ok := m.DeliveryControlsByFingerprint[k]; ok {
+			if err := val.ContextValidate(ctx, formats); err != nil {
+				return err
+			}
+		}
+
+	}
+
 	return nil
 }
 
