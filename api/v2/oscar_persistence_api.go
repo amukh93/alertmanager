@@ -4,6 +4,7 @@
 package v2
 
 import (
+	"context"
 	"crypto/hmac"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/prometheus/alertmanager/alert"
 	"github.com/prometheus/alertmanager/config"
 )
 
@@ -43,7 +45,10 @@ func (p *nativePersistence) load() error {
 	p.active = &disk.Set
 	p.durable = disk.Set.Revision
 	for key, m := range disk.Misses {
-		// A rolling provider timeout can advance after cutover. Preserve the original miss.
+		// Allow rolling timeouts through a full five-day retention horizon.
+		if !m.EndsAt.Add(120 * time.Hour).After(p.now()) {
+			continue
+		}
 		e := persistenceEvent{Operation: "commit", Generation: m.Generation, StartsAt: m.StartsAt, Fingerprint: m.Fingerprint, Source: "direct"}
 		e.Alert.EndsAt = m.EndsAt
 		if key != m.Fingerprint {
@@ -60,7 +65,8 @@ func (p *nativePersistence) etag() string {
 }
 
 func (p *nativePersistence) publish(c *config.Coordinator, etag string, set *config.PersistenceSet) error {
-	return c.PublishPersistence(p.dir, func(save func([]byte, func() error) error) error {
+	var verify []persistenceEvent
+	err := c.PublishPersistence(p.dir, func(save func([]byte, func() error) error) error {
 		if p.compatible != nil && !p.compatible() {
 			return errUnverified
 		}
@@ -76,7 +82,10 @@ func (p *nativePersistence) publish(c *config.Coordinator, etag string, set *con
 		serial, term := p.serial, p.term
 		disk := persistenceOverlay{Set: *set, Misses: map[string]persistenceMiss{}}
 		for k, e := range p.records {
-			if !e.Resolved && e.ReceiptID == "" {
+			if e.Persistence.Unknown && !e.Resolved && e.Operation == "commit" && set.Revision == e.Persistence.Revision && set.Digest == e.Persistence.Digest {
+				verify = append(verify, e)
+			}
+			if !e.Resolved && e.ReceiptID == "" && e.Alert.EndsAt.Add(120*time.Hour).After(p.now()) {
 				disk.Misses[k] = persistenceMiss{e.Fingerprint, e.StartsAt, e.Alert.EndsAt, e.Generation}
 			}
 		}
@@ -92,6 +101,7 @@ func (p *nativePersistence) publish(c *config.Coordinator, etag string, set *con
 				return errUnverified
 			}
 			p.active = set
+			p.verify = verify
 			p.verified = true
 			p.broken = false
 			p.durable = -1
@@ -104,6 +114,32 @@ func (p *nativePersistence) publish(c *config.Coordinator, etag string, set *con
 		}
 		return err
 	})
+	return err
+}
+
+// Reconcile only authenticated matching revisions, outside the publication transaction.
+func (p *nativePersistence) verifyBindings(ctx context.Context) {
+	p.mu.Lock()
+	n := min(32, len(p.verify))
+	verify := p.verify[:n]
+	p.verify = p.verify[n:]
+	if len(p.verify) == 0 {
+		p.verify = nil
+	}
+	p.mu.Unlock()
+	for _, e := range verify {
+		a := alert.New(e.Alert, p.now(), false)
+		a.ManagedMember = alert.ManagedMembership{Episode: e.EpisodeKey, Generation: e.ManagedGeneration}
+		receipt, err := p.beginTransition(ctx, a, e.ReceiptID)
+		if err != nil {
+			continue
+		}
+		if err := receipt.Accept(a); err != nil {
+			_ = receipt.Complete(nil)
+			continue
+		}
+		_ = receipt.Complete(a)
+	}
 }
 
 func (p *nativePersistence) status(ready bool) any {

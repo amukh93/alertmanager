@@ -64,8 +64,11 @@ func (api *API) checkPersistence(ctx context.Context, q persistenceCheck) (persi
 		return result, errStale
 	}
 	a, err := p.current(model.Fingerprint(n))
-	if err != nil || a == nil || !a.StartsAt.Equal(q.StartsAt) {
+	if err != nil || a == nil {
 		return result, errUnverified
+	}
+	if !a.StartsAt.Equal(q.StartsAt) {
+		return result, errStale
 	}
 	key := identity(a)
 	p.mu.RLock()

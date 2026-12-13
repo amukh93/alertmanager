@@ -42,6 +42,7 @@ type persistenceDecision struct {
 }
 
 type persistenceEvent struct {
+	original          *persistenceEvent
 	ManagedGeneration int64               `json:"managed_generation,omitempty"`
 	Operation         string              `json:"operation"`
 	Term              int64               `json:"term"`
@@ -60,33 +61,41 @@ type persistenceEvent struct {
 }
 
 type nativePersistence struct {
-	scan         *os.File
-	compatible   func() bool
-	claimed      int64
-	debt         atomic.Bool
-	serial       uint64
-	broken       bool
-	current      func(model.Fingerprint) (*alert.Alert, error)
-	mu           sync.RWMutex
-	active       *config.PersistenceSet
-	verified     bool
-	durable      int64
-	term         int64
-	runtime      string
-	dir          string
-	now          func() time.Time
-	send         func(context.Context, persistenceEvent) error
-	restrictions func(context.Context, *alert.Alert) (bool, bool, error)
-	records      map[string]persistenceEvent
-	inflight     map[string]bool
-	highWater    int
-	wake         chan struct{}
+	ownerRestored bool
+	replaying     map[string]bool
+	verify        []persistenceEvent
+	expiry        chan *alert.Alert
+	scan          *os.File
+	compatible    func() bool
+	claimed       int64
+	debt          atomic.Bool
+	serial        uint64
+	broken        bool
+	current       func(model.Fingerprint) (*alert.Alert, error)
+	mu            sync.RWMutex
+	active        *config.PersistenceSet
+	verified      bool
+	durable       int64
+	term          int64
+	runtime       string
+	dir           string
+	now           func() time.Time
+	send          func(context.Context, persistenceEvent) error
+	restrictions  func(context.Context, *alert.Alert) (bool, bool, error)
+	records       map[string]persistenceEvent
+	inflight      map[string]bool
+	highWater     int
+	wake          chan struct{}
 }
 
 func newPersistence(dir string) *nativePersistence {
 	empty := &config.PersistenceSet{Rules: []config.PersistenceRule{}}
 	_ = empty.Compile()
-	return &nativePersistence{active: empty, runtime: uuid.NewString(), dir: dir, now: time.Now, records: map[string]persistenceEvent{}, inflight: map[string]bool{}, wake: make(chan struct{}, 1)}
+	return &nativePersistence{
+		active: empty, runtime: uuid.NewString(), dir: dir, now: time.Now,
+		replaying: map[string]bool{}, records: map[string]persistenceEvent{}, inflight: map[string]bool{},
+		expiry: make(chan *alert.Alert, 65536), wake: make(chan struct{}, 1),
+	}
 }
 
 func identity(a *alert.Alert) string {
@@ -128,7 +137,7 @@ func (api *API) persistenceControls(a *alert.Alert, now time.Time) ([]persistenc
 	key := identity(source)
 	p.mu.RLock()
 	e, ok := p.records[key]
-	uncertain := p.inflight[key] || ok && e.ReceiptID != "" && (p.term == 0 || p.term != e.Term || e.Persistence.Unknown)
+	uncertain := !ok && source.ManagedReceiver || p.inflight[key] || ok && e.ReceiptID != "" && (p.term == 0 || p.term != e.Term || e.Persistence.Unknown || e.Operation != "commit")
 	p.mu.RUnlock()
 	if !ok || e.Resolved || !e.StartsAt.Equal(source.StartsAt) || e.Fingerprint != source.Fingerprint().String() {
 		return nil, uncertain
@@ -146,11 +155,11 @@ var errUnverified = errors.New("persistence authority unavailable")
 var errStale = errors.New("stale persistence transition")
 
 // prepare pins a miss as well as a match. Publication and admission use the same lock.
-func (p *nativePersistence) prepare(a *alert.Alert) (persistenceEvent, error) {
+func (p *nativePersistence) prepareTransition(a *alert.Alert, expected string) (persistenceEvent, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	key := identity(a)
-	if p.inflight[key] {
+	if p.inflight[key] || p.replaying[key] {
 		return persistenceEvent{}, errUnverified
 	}
 	now := p.now().UTC()
@@ -160,13 +169,16 @@ func (p *nativePersistence) prepare(a *alert.Alert) (persistenceEvent, error) {
 	}
 	managed := a.ManagedMember.Episode != ""
 	resolved := a.ResolvedAt(now) || a.ManagedOperationKind == "clear"
-	if exists && old.Operation != "commit" {
+	if expected != "" && expected != old.ReceiptID {
+		return persistenceEvent{}, errStale
+	}
+	if exists && old.Operation == "unconfirmed" && (!managed && !a.StartsAt.Equal(old.StartsAt) || old.Resolved) {
 		return persistenceEvent{}, errUnverified
 	}
 	if exists && managed && a.ManagedMember.Generation < old.ManagedGeneration {
 		return persistenceEvent{}, errStale
 	}
-	if exists && !managed && (old.ReceiptID != "" || p.active.Revision > 0) {
+	if exists && !managed && old.ReceiptID != "" {
 		if a.StartsAt.Before(old.StartsAt) || resolved && !a.StartsAt.Equal(old.StartsAt) {
 			return persistenceEvent{}, errStale
 		}
@@ -181,7 +193,8 @@ func (p *nativePersistence) prepare(a *alert.Alert) (persistenceEvent, error) {
 		return persistenceEvent{}, errStale
 	}
 	e := old
-	if !exists || !managed && !old.StartsAt.Equal(a.StartsAt) {
+	overlapMiss := exists && !old.Resolved && old.ReceiptID == "" && a.StartsAt.Before(old.Alert.EndsAt) && a.EndsAt.After(old.StartsAt)
+	if !exists || !managed && !old.StartsAt.Equal(a.StartsAt) && !overlapMiss {
 		e = persistenceEvent{Source: "direct", EpisodeKey: a.ManagedMember.Episode}
 		if managed {
 			e.Source = "managed"
@@ -201,8 +214,15 @@ func (p *nativePersistence) prepare(a *alert.Alert) (persistenceEvent, error) {
 	if managed {
 		e.ManagedGeneration = a.ManagedMember.Generation
 	}
+	if old.Operation == "unconfirmed" && e.original == nil {
+		old.Operation = "commit"
+		e.original = &old
+	}
+	if p.verified && e.Persistence.Unknown && e.Persistence.Revision == p.active.Revision && e.Persistence.Digest == p.active.Digest {
+		e.Persistence.Unknown = false
+	}
 	e.Operation = "reserve"
-	if len(e.Persistence.Rules) > 0 || e.Persistence.Unknown {
+	if e.ReceiptID != "" || len(e.Persistence.Rules) > 0 || e.Persistence.Unknown {
 		if e.Incarnation == "" {
 			e.Incarnation = uuid.NewString()
 		}
@@ -214,6 +234,11 @@ func (p *nativePersistence) prepare(a *alert.Alert) (persistenceEvent, error) {
 }
 
 // Journal only enrolled transitions. A prepared record alone never proves acceptance.
+type persistenceJournal struct {
+	persistenceEvent
+	Queued *persistenceEvent `json:"queued,omitempty"`
+}
+
 func (p *nativePersistence) journal(e persistenceEvent) error {
 	data, err := json.Marshal(e)
 	if err != nil {
@@ -221,6 +246,13 @@ func (p *nativePersistence) journal(e persistenceEvent) error {
 	}
 	if len(data) > 128<<10 {
 		return errors.New("persistence receipt exceeds owner limit")
+	}
+	if e.original != nil {
+		data, err = json.Marshal(persistenceJournal{*e.original, &e})
+		if err != nil {
+			return err
+		}
+		e = *e.original
 	}
 	f, err := os.CreateTemp(p.dir, ".persistence-*")
 	if err != nil {
@@ -253,8 +285,11 @@ func (p *nativePersistence) receiptPath(e persistenceEvent) string {
 
 // begin runs outside provider locks. The completion argument is the actual stored member or nil.
 func (p *nativePersistence) begin(ctx context.Context, a *alert.Alert) (provider.PersistenceReceipt, error) {
+	return p.beginTransition(ctx, a, "")
+}
+func (p *nativePersistence) beginTransition(ctx context.Context, a *alert.Alert, expected string) (provider.PersistenceReceipt, error) {
 	key := identity(a)
-	e, err := p.prepare(a)
+	e, err := p.prepareTransition(a, expected)
 	if err != nil {
 		return provider.PersistenceReceipt{}, err
 	}
@@ -269,11 +304,15 @@ func (p *nativePersistence) begin(ctx context.Context, a *alert.Alert) (provider
 				e.Silenced = true
 			}
 		}
-		if err = p.journal(e); err != nil {
+		if e.original != nil {
+			reserveErr = errUnverified
+		} else if err = p.journal(e); err != nil {
 			release()
 			return provider.PersistenceReceipt{}, err
 		}
-		reserveErr = p.send(ctx, e)
+		if e.original == nil {
+			reserveErr = p.send(ctx, e)
+		}
 	}
 	var receipt provider.PersistenceReceipt
 	if e.ReceiptID != "" {
@@ -298,6 +337,9 @@ func (p *nativePersistence) begin(ctx context.Context, a *alert.Alert) (provider
 		}
 		if e.ReceiptID != "" {
 			if stored == nil {
+				if e.original != nil {
+					return errUnverified
+				}
 				if err := p.journal(e); err != nil {
 					return err
 				}
@@ -312,8 +354,8 @@ func (p *nativePersistence) begin(ctx context.Context, a *alert.Alert) (provider
 		if stored != nil {
 			p.mu.Lock()
 			if reserveErr != nil {
-				e.Persistence.Unknown = true
 				e.Operation = "unconfirmed"
+				p.debt.Store(true)
 			}
 			p.records[key] = e
 			p.serial++

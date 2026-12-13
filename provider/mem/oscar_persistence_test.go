@@ -66,3 +66,20 @@ func TestPersistenceExpiryOutsideLockAC2(t *testing.T) {
 	p.gc()
 	require.True(t, called)
 }
+
+func TestPersistenceAdmissionFailureDoesNotAbortBatchAC4(t *testing.T) {
+	t.Parallel()
+	p := clearProvider(t, &clearCallback{})
+	p.EnableManaged()
+	p.SetPersistence(func(_ context.Context, a *alert.Alert) (provider.PersistenceReceipt, error) {
+		if a.Labels["variant"] == "1" {
+			return provider.PersistenceReceipt{}, errors.New("refused")
+		}
+		return provider.PersistenceReceipt{}, nil
+	}, nil)
+	other := managedFixture(2, "problem")
+	require.Error(t, p.Put(t.Context(), managedFixture(1, "problem"), other))
+	got, err := p.Get(other.Fingerprint())
+	require.NoError(t, err)
+	require.Same(t, other, got)
+}

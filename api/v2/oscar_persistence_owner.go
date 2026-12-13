@@ -4,6 +4,7 @@
 package v2
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,8 @@ import (
 )
 
 type persistenceRestore struct{}
+
+var errReplayPending = errors.New("persistence replay in progress")
 
 // ConfigurePersistence installs a separate publisher without loading managed inhibition.
 func (api *API) ConfigurePersistence(c *config.Coordinator, dir string, key []byte, forbidden ...[]byte) error {
@@ -71,17 +74,37 @@ func (api *API) installPersistence() error {
 
 	store.SetPersistence(func(ctx context.Context, a *alert.Alert) (provider.PersistenceReceipt, error) {
 		if ctx.Value(persistenceRestore{}) != nil {
-			key := identity(a)
-			p.mu.RLock()
-			e := p.records[key]
-			p.mu.RUnlock()
-			if e.ReceiptID != "" {
-				return provider.PersistenceReceipt{Ready: p.guard(key, e.Incarnation)}, nil
-			}
-			return provider.PersistenceReceipt{}, nil
+			key, fp, start := identity(a), a.Fingerprint().String(), a.StartsAt
+			return provider.PersistenceReceipt{Ready: func() bool {
+				p.mu.RLock()
+				defer p.mu.RUnlock()
+				e, ok := p.records[key]
+				if !ok {
+					return false
+				}
+				if e.Fingerprint != fp || !e.StartsAt.Equal(start) || p.inflight[key] {
+					return false
+				}
+				return e.ReceiptID == "" || p.term > 0 && e.Term == p.term && e.Operation == "commit" && !e.Persistence.Unknown
+			}}, nil
 		}
 		return p.begin(ctx, a)
-	}, api.persistenceExpired)
+	}, func(a *alert.Alert) {
+		select {
+		case p.expiry <- a:
+		case <-o.store.ManagedShutdown():
+		}
+	})
+	go func() {
+		for {
+			select {
+			case a := <-p.expiry:
+				api.persistenceExpired(a)
+			case <-o.store.ManagedShutdown():
+				return
+			}
+		}
+	}()
 	o.persistence.Store(api)
 	return nil
 }
@@ -101,8 +124,13 @@ func (api *API) persistenceExpired(a *alert.Alert) {
 	p.mu.RLock()
 	e, ok := p.records[key]
 	p.mu.RUnlock()
-	if !ok || !e.StartsAt.Equal(a.StartsAt) || e.Fingerprint != a.Fingerprint().String() {
+	if !ok || !e.StartsAt.Equal(a.StartsAt) || !a.EndsAt.Equal(e.Alert.EndsAt) || e.Fingerprint != a.Fingerprint().String() {
 		return
+	}
+	if p.current != nil {
+		if _, err := p.current(a.Fingerprint()); err == nil {
+			return
+		}
 	}
 	if !e.Resolved && e.ReceiptID != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -112,7 +140,7 @@ func (api *API) persistenceExpired(a *alert.Alert) {
 		if ended.ManagedMember.Episode != "" {
 			ended.ManagedMember.Generation = e.ManagedGeneration
 		}
-		receipt, err := p.begin(ctx, &ended)
+		receipt, err := p.beginTransition(ctx, &ended, e.ReceiptID)
 		if err == nil {
 			err = receipt.Accept(&ended)
 		}
@@ -128,7 +156,7 @@ func (api *API) persistenceExpired(a *alert.Alert) {
 	}
 	p.mu.Lock()
 	current := p.records[key]
-	if !p.inflight[key] && current.StartsAt.Equal(a.StartsAt) && current.Fingerprint == e.Fingerprint && (current.Resolved || current.ReceiptID == "") {
+	if !p.inflight[key] && current.StartsAt.Equal(a.StartsAt) && current.Fingerprint == e.Fingerprint && (current.Operation == "commit" && (current.Resolved || current.ReceiptID == "" && e.Generation == current.Generation)) {
 		delete(p.records, key)
 		p.serial++
 	}
@@ -152,6 +180,9 @@ func (api *API) syncPersistence(ctx context.Context, version int, ownerTerm int6
 	p.mu.Unlock()
 	if term == 0 || p.debt.Swap(false) {
 		if err := api.recoverPersistence(ctx, term); err != nil {
+			if !errors.Is(err, errReplayPending) {
+				p.closeScan()
+			}
 			p.mu.Lock()
 			p.term = 0
 			p.mu.Unlock()
@@ -163,6 +194,7 @@ func (api *API) syncPersistence(ctx context.Context, version int, ownerTerm int6
 	p.term = p.claimed
 	term = p.term
 	p.mu.Unlock()
+	p.verifyBindings(ctx)
 	select {
 	case <-p.wake:
 		var ack struct{ Accepted bool }
@@ -178,7 +210,7 @@ func (api *API) syncPersistence(ctx context.Context, version int, ownerTerm int6
 func (api *API) recoverPersistence(ctx context.Context, term int64) error {
 	p := api.persistence
 	cursor := ""
-	for {
+	for !p.ownerRestored {
 		var page struct {
 			Accepted              bool
 			Term                  int64
@@ -212,6 +244,7 @@ func (api *API) recoverPersistence(ctx context.Context, term int64) error {
 		}
 		cursor = page.Cursor
 		if cursor == "" {
+			p.ownerRestored = true
 			break
 		}
 	}
@@ -239,55 +272,18 @@ func (api *API) recoverPersistence(ctx context.Context, term int64) error {
 		if !strings.HasPrefix(file, "persistence-") || !strings.HasSuffix(file, ".json") {
 			continue
 		}
-		name := filepath.Join(p.dir, file)
-		data, err := os.ReadFile(name)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		var e persistenceEvent
-		if json.Unmarshal(data, &e) != nil || !managedUUID.MatchString(e.ReceiptID) || name != p.receiptPath(e) {
-			return errUnverified
-		}
-		key := e.Fingerprint
-		if e.Source == "managed" {
-			key = e.EpisodeKey
-		}
-		p.mu.RLock()
-		busy := p.inflight[key]
-		p.mu.RUnlock()
-		if busy {
-			p.debt.Store(true)
-			continue
-		}
-		e.Term = term
-		switch e.Operation {
-		case "reserve", "cancel":
-			e.Operation = "cancel"
-		case "commit":
-			reserve := e
-			reserve.Operation = "reserve"
-			if err := p.send(ctx, reserve); err != nil {
-				return err
-			}
-		default:
-			return errUnverified
-		}
-		if err := p.send(ctx, e); err != nil {
-			return err
-		}
-		if e.Operation == "commit" {
-			if err := api.restorePersistence(ctx, e); err != nil {
-				return err
-			}
-		}
-		if err := os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := api.replayJournal(ctx, term, filepath.Join(p.dir, file)); err != nil {
 			return err
 		}
 	}
+	if p.scan != nil || p.debt.Load() {
+		return errReplayPending
+	}
 	return nil
+}
+
+func projectionMatches(a *alert.Alert, e persistenceEvent) bool {
+	return a != nil && a.StartsAt.Equal(e.StartsAt) && a.EndsAt.Equal(e.Alert.EndsAt) && a.Annotations.Equal(e.Alert.Annotations) && a.Labels.Equal(e.Alert.Labels) && a.GeneratorURL == e.Alert.GeneratorURL
 }
 
 func (api *API) restorePersistence(ctx context.Context, e persistenceEvent) error {
@@ -328,14 +324,16 @@ func (api *API) restorePersistence(ctx context.Context, e persistenceEvent) erro
 			if !current.StartsAt.Equal(e.StartsAt) {
 				return errUnverified
 			}
-			return nil
+			if projectionMatches(current, e) {
+				return nil
+			}
 		}
 		a := alert.New(e.Alert, p.now(), false)
 		if err := api.alerts.Put(context.WithValue(ctx, persistenceRestore{}, true), a); err != nil {
 			return err
 		}
 		current, err := p.current(a.Fingerprint())
-		if err != nil || !current.StartsAt.Equal(e.StartsAt) {
+		if err != nil || !projectionMatches(current, e) {
 			return errUnverified
 		}
 	}
@@ -347,4 +345,74 @@ func (p *nativePersistence) closeScan() {
 		_ = p.scan.Close()
 		p.scan = nil
 	}
+}
+
+func (api *API) replayJournal(ctx context.Context, term int64, name string) error {
+	p := api.persistence
+	data, err := os.ReadFile(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var journal persistenceJournal
+	if json.Unmarshal(data, &journal) != nil {
+		return errUnverified
+	}
+	e := journal.persistenceEvent
+	if !managedUUID.MatchString(e.ReceiptID) || name != p.receiptPath(e) {
+		return errUnverified
+	}
+	key := e.Fingerprint
+	if e.Source == "managed" {
+		key = e.EpisodeKey
+	}
+	p.mu.Lock()
+	if p.inflight[key] || p.replaying[key] {
+		p.mu.Unlock()
+		return errUnverified
+	}
+	p.replaying[key] = true
+	p.mu.Unlock()
+	defer func() { p.mu.Lock(); delete(p.replaying, key); p.mu.Unlock() }()
+	// A refresh may have atomically replaced the journal before we claimed the member.
+	current, err := os.ReadFile(name)
+	if err != nil || !bytes.Equal(data, current) {
+		return errUnverified
+	}
+	e.Term = term
+	switch e.Operation {
+	case "reserve", "cancel":
+		e.Operation = "cancel"
+	case "commit":
+		reserve := e
+		reserve.Operation = "reserve"
+		if err := p.send(ctx, reserve); err != nil {
+			return err
+		}
+	default:
+		return errUnverified
+	}
+	if err := p.send(ctx, e); err != nil {
+		return err
+	}
+	if e.Operation == "commit" {
+		if err := api.restorePersistence(ctx, e); err != nil {
+			return err
+		}
+	}
+	if next := journal.Queued; next != nil {
+		if next.Incarnation != e.Incarnation || next.Generation <= e.Generation || next.Operation != "commit" || !managedUUID.MatchString(next.ReceiptID) {
+			return errUnverified
+		}
+		if err := p.journal(*next); err != nil {
+			return err
+		}
+		p.debt.Store(true)
+	}
+	if err := os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }

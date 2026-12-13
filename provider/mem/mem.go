@@ -524,13 +524,15 @@ type persistenceContext struct{}
 // Put adds the given alert to the set.
 func (a *Alerts) Put(ctx context.Context, alerts ...*alert.Alert) error {
 	if stream := a.handoff.Load(); stream != nil {
+		var failures error
 		for _, incoming := range alerts {
 			var receipt provider.PersistenceReceipt
 			var err error
 			if a.admission != nil {
 				receipt, err = a.admission(ctx, incoming)
 				if err != nil {
-					return err
+					failures = errors.Join(failures, err)
+					continue
 				}
 			}
 			if receipt.Ready != nil {
@@ -562,10 +564,10 @@ func (a *Alerts) Put(ctx context.Context, alerts ...*alert.Alert) error {
 				err = errors.Join(err, receipt.Complete(stored))
 			}
 			if err != nil {
-				return err
+				failures = errors.Join(failures, err)
 			}
 		}
-		return nil
+		return failures
 	}
 	wait := time.Now()
 	a.mtx.Lock()

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -354,7 +355,7 @@ func TestPersistenceUnverifiedEmptyStartupAC4(t *testing.T) {
 	_, a, _, _ := persistenceFixture(t)
 	p := newPersistence(t.TempDir())
 	require.NoError(t, p.load())
-	e, err := p.prepare(a)
+	e, err := p.prepareTransition(a, "")
 	require.NoError(t, err)
 	require.True(t, e.Persistence.Unknown)
 	require.NotEmpty(t, e.ReceiptID)
@@ -371,8 +372,9 @@ func TestPersistencePreCutoverOverlapAC1(t *testing.T) {
 	require.NoError(t, receipt.Complete(a))
 	p.active = set
 	a.StartsAt = a.StartsAt.Add(time.Nanosecond)
-	_, err = p.prepare(a)
-	require.ErrorIs(t, err, errStale)
+	e, err := p.prepareTransition(a, "")
+	require.NoError(t, err)
+	require.Empty(t, e.ReceiptID)
 }
 
 func TestPersistenceNewerJournalWinsAC4(t *testing.T) {
@@ -434,4 +436,151 @@ func TestPersistenceManagedExpiryAC2(t *testing.T) {
 	require.Len(t, *calls, 4)
 	require.True(t, (*calls)[3].Resolved)
 	require.Empty(t, api.persistence.records)
+}
+
+func TestPersistenceExpiryDoesNotClearRefreshAC2(t *testing.T) {
+	t.Parallel()
+	api, a, _, calls := persistenceFixture(t)
+	old := *a
+	old.EndsAt = a.EndsAt.Add(-time.Minute)
+	for _, source := range []*alert.Alert{&old, a} {
+		receipt, err := api.persistence.begin(t.Context(), source)
+		require.NoError(t, err)
+		require.NoError(t, receipt.Accept(source))
+		require.NoError(t, receipt.Complete(source))
+	}
+	api.persistenceExpired(&old)
+	require.Len(t, *calls, 4)
+	require.False(t, api.persistence.records[identity(a)].Resolved)
+}
+
+func TestPersistenceStaleStartAC3(t *testing.T) {
+	t.Parallel()
+	api, a, _, _ := persistenceFixture(t)
+	api.persistence.current = func(model.Fingerprint) (*alert.Alert, error) { return a, nil }
+	_, err := api.checkPersistence(t.Context(), persistenceCheck{Term: 1, Incarnation: "old", Fingerprint: a.Fingerprint().String(), StartsAt: a.StartsAt.Add(-time.Nanosecond)})
+	require.ErrorIs(t, err, errStale)
+}
+
+func TestPersistenceReplayKeepsLatestProjectionAC4(t *testing.T) {
+	t.Parallel()
+	api, a, _, calls := persistenceFixture(t)
+	src := api.persistence
+	store, err := mem.NewAlerts(t.Context(), time.Hour, 0, nil, promslog.NewNopLogger(), eventrecorder.NopRecorder(), prometheus.NewRegistry(), nil)
+	require.NoError(t, err)
+	t.Cleanup(store.Close)
+	restored := newPersistence(t.TempDir())
+	restored.current = store.Get
+	api.alerts = store
+	api.persistence = restored
+	for range 2 {
+		a.EndsAt = a.EndsAt.Add(time.Minute)
+		receipt, err := src.begin(t.Context(), a)
+		require.NoError(t, err)
+		require.NoError(t, receipt.Accept(a))
+		require.NoError(t, receipt.Complete(a))
+		require.NoError(t, api.restorePersistence(t.Context(), (*calls)[len(*calls)-1]))
+	}
+	current, err := store.Get(a.Fingerprint())
+	require.NoError(t, err)
+	require.Equal(t, a.EndsAt, current.EndsAt)
+}
+
+func TestPersistenceReconcilesVerifiedStartupAC4(t *testing.T) {
+	t.Parallel()
+	api, a, _, _ := persistenceFixture(t)
+	p := api.persistence
+	p.verified = false
+	receipt, err := p.begin(t.Context(), a)
+	require.NoError(t, err)
+	require.NoError(t, receipt.Accept(a))
+	require.NoError(t, receipt.Complete(a))
+	require.False(t, receipt.Ready())
+	start := p.records[identity(a)].Persistence.AdmittedAt
+	c := config.NewCoordinator("", prometheus.NewRegistry(), promslog.NewNopLogger())
+	c.Subscribe(func(*config.Config) error { return nil })
+	cfg, err := config.Load("route:\n  receiver: good\nreceivers:\n- name: good\n")
+	require.NoError(t, err)
+	require.NoError(t, c.ApplyConfig(cfg))
+	require.NoError(t, p.publish(c, p.etag(), p.active))
+	p.verifyBindings(t.Context())
+	require.True(t, receipt.Ready())
+	require.Equal(t, start, p.records[identity(a)].Persistence.AdmittedAt)
+}
+
+func TestPersistenceOutageRefreshAndClearAC4(t *testing.T) {
+	t.Parallel()
+	api, a, now, _ := persistenceFixture(t)
+	p := api.persistence
+	p.send = func(context.Context, persistenceEvent) error { return errUnverified }
+	for i := range 3 {
+		if i == 1 {
+			a.EndsAt = a.EndsAt.Add(time.Hour)
+		}
+		if i == 2 {
+			a.EndsAt = *now
+		}
+		receipt, err := p.begin(t.Context(), a)
+		require.NoError(t, err)
+		require.NoError(t, receipt.Accept(a))
+		_ = receipt.Complete(a)
+		require.False(t, receipt.Ready())
+	}
+	require.True(t, p.records[identity(a)].Resolved)
+	p.claimed = 1
+	p.ownerRestored = true
+	select {
+	case <-p.wake:
+	default:
+		t.Fatal("expected coalesced clear wake")
+	}
+	var accepted []bool
+	p.send = func(_ context.Context, e persistenceEvent) error {
+		if e.Operation == "commit" {
+			accepted = append(accepted, e.Resolved)
+		}
+		return nil
+	}
+	require.ErrorIs(t, api.syncPersistence(t.Context(), 1, 1), errReplayPending)
+	require.NoError(t, api.syncPersistence(t.Context(), 1, 1))
+	require.Equal(t, []bool{false, true}, accepted)
+	require.Equal(t, "commit", p.records[identity(a)].Operation)
+}
+
+func TestPersistenceReplayRetriesSkippedBatchAC4(t *testing.T) {
+	t.Parallel()
+	api, _, _, _ := persistenceFixture(t)
+	p := api.persistence
+	p.claimed = 1
+	pages := 0
+	client := managedTestClient(t, "http", "")
+	client.http.Transport = ownerTransport(func(*http.Request) (*http.Response, error) {
+		pages++
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"term":1,"accepted":true,"records":[],"reservations":[]}`))}, nil
+	})
+	api.managedOwner = &managedOwner{client: client}
+	for i := range 110 {
+		e := persistenceEvent{Operation: "reserve", ReceiptID: fmt.Sprintf("00000000-0000-4000-8000-%012d", i)}
+		require.NoError(t, p.journal(e))
+	}
+	recovered := map[string]bool{}
+	fail := true
+	p.send = func(_ context.Context, e persistenceEvent) error {
+		if fail {
+			fail = false
+			return errUnverified
+		}
+		require.Equal(t, "cancel", e.Operation)
+		recovered[e.ReceiptID] = true
+		return nil
+	}
+	p.debt.Store(true)
+	require.ErrorIs(t, api.syncPersistence(t.Context(), 1, 1), errUnverified)
+	require.Zero(t, p.term)
+	require.ErrorIs(t, api.syncPersistence(t.Context(), 1, 1), errReplayPending)
+	require.Zero(t, p.term)
+	require.NoError(t, api.syncPersistence(t.Context(), 1, 1))
+	require.Len(t, recovered, 110)
+	require.Equal(t, 1, pages)
+	require.Equal(t, int64(1), p.term)
 }
