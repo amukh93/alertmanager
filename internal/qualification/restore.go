@@ -33,8 +33,8 @@ func (s *Store) restore(now time.Time) error {
 					}
 					continue
 				}
-				if !r.StartsAt.IsZero() && held(r.State) {
-					s.vmHeld.Store(r.Key, r.Occurrence)
+				if r.vmBound() {
+					s.vmBound.Store(r.Key, struct{}{})
 				}
 				if r.State != Pending {
 					continue

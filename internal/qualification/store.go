@@ -81,6 +81,7 @@ type Event struct {
 
 // Policy is selected by the trusted adapter for the first event of an occurrence.
 type Policy struct {
+	bypassVM bool
 	// Owner is resolved by the trusted intake before rule matching. Immediate
 	// remains on ordinary intake through clear. Pending denotes a bound wait.
 	Owner State `json:"-"`
@@ -134,8 +135,8 @@ type Delivery struct {
 
 // Store serializes transitions and keeps outbound commands in the same transaction.
 type Store struct {
-	vmHeld sync.Map
-	marks  map[Key]mark
+	vmBound sync.Map
+	marks   map[Key]mark
 
 	db     *bolt.DB
 	path   string
@@ -292,7 +293,7 @@ func (s *Store) save(tx *bolt.Tx, old, r Row) error {
 		r.Policy = Policy{}
 	}
 	a := tx.Bucket(activeIndex)
-	if waiting(r.State) || r.State == Unverified || r.State == Qualified && !r.Clear {
+	if r.vmBound() || held(r.State) || r.State == Qualified && !r.Clear {
 		if err := a.Put(r.Key.bytes(), []byte(r.State)); err != nil {
 			return err
 		}
@@ -302,10 +303,10 @@ func (s *Store) save(tx *bolt.Tx, old, r Row) error {
 	tx.OnCommit(func() {
 		delete(s.marks, r.Key)
 		if !r.StartsAt.IsZero() {
-			if held(r.State) {
-				s.vmHeld.Store(r.Key, r.Occurrence)
+			if r.vmBound() {
+				s.vmBound.Store(r.Key, struct{}{})
 			} else {
-				s.vmHeld.Delete(r.Key)
+				s.vmBound.Delete(r.Key)
 			}
 		}
 		if r.State == Pending {
@@ -369,6 +370,15 @@ func (s *Store) Observe(e Event, p Policy, now time.Time) (State, error) {
 		r := old
 		if !e.StartsAt.IsZero() {
 			if err := s.observeVM(tx, &r, e, p, now, hash); err != nil {
+				if errors.Is(err, errBypassVM) {
+					result = Immediate
+					if !held(old.State) {
+						return nil
+					}
+					r = old
+					r.State = Discarded
+					return s.save(tx, old, r)
+				}
 				var prior *PriorOccurrence
 				if !errors.As(err, &prior) || !r.Superseded || old.Superseded {
 					return err
@@ -579,7 +589,7 @@ func (s *Store) Advance(now time.Time) error {
 					if err := quarantineActive(tx, key.bytes()); err != nil {
 						return err
 					}
-					tx.OnCommit(func() { delete(s.hot, key); delete(s.marks, key); s.vmHeld.Delete(key) })
+					tx.OnCommit(func() { delete(s.hot, key); delete(s.marks, key); s.vmBound.Delete(key) })
 				}
 				if old.Key == key && validTimerKey && waiting(old.State) && errors.Is(err, ErrConflict) && index.Get(old.timer()) == nil {
 					suspect := old
@@ -698,7 +708,9 @@ func (s *Store) Active(scope string) ([]Row, error) {
 				diagnostic = ErrConflict
 				continue
 			}
-			result = append(result, r)
+			if r.State != Accepted && !r.Clear {
+				result = append(result, r)
+			}
 		}
 		return nil
 	})

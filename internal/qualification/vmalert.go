@@ -4,11 +4,14 @@
 package qualification
 
 import (
+	"errors"
 	"math"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
 )
+
+var errBypassVM = errors.New("no live VMAlert wait")
 
 const refreshWindow = 2 * time.Minute
 
@@ -29,11 +32,12 @@ func (s *Store) ObserveVMAlert(key Key, source Source, a VMAlert, p Policy, now 
 		return Immediate, nil
 	}
 	if p.Owner == Immediate || p.Owner == "" && (!p.Types.Allows(source) || p.Seconds == 0 || a.Critical && p.CriticalSeconds == 0) {
-		if start, ok := s.vmHeld.Load(key); ok && a.StartsAt.Unix() > 0 && a.StartsAt.Year() <= 2200 && start == uint64(a.StartsAt.UnixNano()) {
-			p.Owner = Pending
-		} else {
-			return s.bypassVM(key, a.StartsAt, now)
+		// A missing binding bypasses even if the database is unavailable. A hit
+		// is only a hint. Recheck ownership under the transaction lock.
+		if _, ok := s.vmBound.Load(key); !ok {
+			return Immediate, nil
 		}
+		p = Policy{Owner: Pending, bypassVM: true}
 	}
 	if a.StartsAt.Unix() <= 0 || a.StartsAt.Year() > 2200 || a.StartsAt.After(now) || a.EndsAt.Before(a.StartsAt) || a.EndsAt.Year() > 2200 {
 		return "", ErrInvalid
@@ -48,6 +52,10 @@ func (s *Store) ObserveVMAlert(key Key, source Source, a VMAlert, p Policy, now 
 	return s.Observe(e, p, now)
 }
 
+func (r Row) vmBound() bool {
+	return !r.StartsAt.IsZero() && (held(r.State) || r.State == Qualified || r.State == Accepted)
+}
+
 // observeVM runs inside the same transaction as delivery. Only a fresh,
 // still-firing refresh can resume a saved timer. A clear never creates a
 // firing retrospectively. Already qualified handoffs retain their exact order.
@@ -59,9 +67,12 @@ func (s *Store) observeVM(tx *bolt.Tx, r *Row, e Event, p Policy, now time.Time,
 		return ErrStale
 	}
 	if e.Occurrence > r.Occurrence {
+		if e.Clear {
+			return ErrStale
+		}
 		if r.State == Qualified || r.State == Accepted {
 			prior := &PriorOccurrence{r.Occurrence, r.State}
-			if !r.Clear && !e.Clear {
+			if !r.Clear {
 				// A later firing proves replacement, not the time the old alert cleared.
 				// Deliver a distinct terminal marker, with no invented resolution time.
 				r.Clear = true
@@ -74,8 +85,8 @@ func (s *Store) observeVM(tx *bolt.Tx, r *Row, e Event, p Policy, now time.Time,
 			}
 			return prior
 		}
-		if e.Clear {
-			return ErrStale
+		if p.bypassVM {
+			return errBypassVM
 		}
 		next, err := s.admit(e, p, now, hash)
 		if err != nil {
@@ -110,7 +121,13 @@ func (s *Store) observeVM(tx *bolt.Tx, r *Row, e Event, p Policy, now time.Time,
 	}
 	if r.State == Verifying && !now.Before(r.VerifyBy) || r.State == Pending && !now.Before(r.Deadline.Add(refreshWindow)) {
 		// The previous wait expired even if the timer worker has not run yet.
-		next, err := s.admit(e, r.Policy, now, hash)
+		if p.bypassVM {
+			return errBypassVM
+		}
+		if p.Owner == Pending {
+			p = r.Policy
+		}
+		next, err := s.admit(e, p, now, hash)
 		if err != nil {
 			return err
 		}
@@ -131,37 +148,4 @@ func (s *Store) observeVM(tx *bolt.Tx, r *Row, e Event, p Policy, now time.Time,
 		return enqueue(tx, r, now, nil)
 	}
 	return nil
-}
-
-// bypassVM does not open a transaction for an ordinary, unbound resource.
-// A newer trusted firing also ends any older wait on that resource. Such a
-// write retires only the previous wait, never storing the bypassing event.
-func (s *Store) bypassVM(key Key, start, now time.Time) (State, error) {
-	if _, ok := s.vmHeld.Load(key); !ok {
-		return Immediate, nil
-	}
-	if start.IsZero() || start.After(now) {
-		return "", ErrInvalid
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	err := s.db.Update(func(tx *bolt.Tx) error {
-		old, err := s.load(tx, key)
-		if err != nil {
-			return err
-		}
-		if old.StartsAt.IsZero() || !held(old.State) {
-			return nil
-		}
-		if !start.After(old.StartsAt) {
-			return ErrStale
-		}
-		next := old
-		next.State = Discarded
-		return s.save(tx, old, next)
-	})
-	if err != nil {
-		return "", err
-	}
-	return Immediate, nil
 }

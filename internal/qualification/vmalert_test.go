@@ -247,3 +247,73 @@ func TestVMPolicyChange(t *testing.T) {
 	require.Equal(t, Discarded, state)
 	require.Empty(t, s.rows(t))
 }
+
+func TestVMBypassAfterQualification(t *testing.T) {
+	t.Parallel()
+	for _, ack := range []bool{true, false} {
+		for _, reopen := range []bool{true, false} {
+			s, e, n := fixture(t)
+			a := VMAlert{StartsAt: n, EndsAt: n.Add(time.Minute)}
+			_, err := s.ObserveVMAlert(e.Key, vmSource, a, policy(), n)
+			require.NoError(t, err)
+			at := n.Add(16 * time.Minute)
+			a.EndsAt = at.Add(time.Minute)
+			_, err = s.ObserveVMAlert(e.Key, vmSource, a, policy(), at)
+			require.NoError(t, err)
+			if ack {
+				require.NoError(t, s.Ack(s.deliveries(t)[0].ID))
+			}
+			next := VMAlert{StartsAt: at.Add(time.Minute), EndsAt: at.Add(4 * time.Minute)}
+			for range 2 {
+				if reopen {
+					s = restart(t, s, at.Add(2*time.Minute))
+				}
+				if ack {
+					require.Empty(t, s.rows(t))
+				}
+				_, err = s.ObserveVMAlert(e.Key, vmSource, next, Policy{}, at.Add(2*time.Minute))
+				var prior *PriorOccurrence
+				require.ErrorAs(t, err, &prior)
+			}
+			out := s.deliveries(t)
+			require.True(t, out[len(out)-1].Superseded)
+			if !ack {
+				require.ErrorIs(t, s.Ack(out[1].ID), ErrConflict)
+			}
+			for _, d := range out {
+				require.NoError(t, s.Ack(d.ID))
+			}
+			state, err := s.ObserveVMAlert(e.Key, vmSource, next, Policy{}, at.Add(2*time.Minute))
+			require.NoError(t, err)
+			require.Equal(t, Immediate, state)
+		}
+	}
+}
+
+func TestVMExpiredBypass(t *testing.T) {
+	t.Parallel()
+	for _, advanced := range []bool{false, true} {
+		for _, critical := range []bool{false, true} {
+			s, e, n := fixture(t)
+			a := VMAlert{StartsAt: n, EndsAt: n.Add(time.Minute)}
+			_, err := s.ObserveVMAlert(e.Key, vmSource, a, policy(), n)
+			require.NoError(t, err)
+			r := restart(t, s, n.Add(time.Minute))
+			at := n.Add(3 * time.Minute)
+			if advanced {
+				require.NoError(t, r.Advance(at))
+			}
+			a.EndsAt = at.Add(time.Minute)
+			p := Policy{}
+			if critical {
+				p = policy()
+				a.Critical = true
+			}
+			state, err := r.ObserveVMAlert(e.Key, vmSource, a, p, at)
+			require.NoError(t, err)
+			require.Equal(t, Immediate, state)
+			require.Empty(t, r.rows(t))
+			require.Empty(t, r.deliveries(t))
+		}
+	}
+}

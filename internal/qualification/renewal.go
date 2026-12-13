@@ -10,8 +10,8 @@ import (
 )
 
 // PriorOccurrence requests authoritative reconciliation before a refire.
-// Replay the prior source clear through Observe and retry the new event once
-// durable deliveries drain. Never synthesize a clear from a new firing.
+// Drain the VMAlert supersession marker, or reconcile an explicit source
+// clear for other adapters. Retry the new firing only after acknowledgment.
 type PriorOccurrence struct {
 	Occurrence uint64
 	State      State
