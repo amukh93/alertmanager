@@ -646,6 +646,7 @@ func TestScopedPageControlsBeforePagingAC5(t *testing.T) {
 			c := data.Controls[row.Fingerprint]
 			require.True(t, c.Silenced && c.Inhibited && !c.Unknown)
 			require.Len(t, c.Pending, 1)
+			require.Empty(t, c.Pending[0].RuleIDs)
 			names = append(names, row.Labels["alertname"])
 		}
 	}
