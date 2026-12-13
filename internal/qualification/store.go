@@ -64,6 +64,9 @@ func (k Key) valid() bool {
 
 // Event contains a validated, ordered projection. Only an adapter can attest continuity.
 type Event struct {
+	// ConfirmedAt is the trusted source evaluation time, never delivery time.
+	ConfirmedAt time.Time
+
 	Source Source
 	Key
 	Occurrence, Sequence uint64
@@ -225,6 +228,9 @@ func (r Row) timer() []byte {
 }
 func (s *Store) load(tx *bolt.Tx, k Key) (Row, error) {
 	var r Row
+	if tx.Bucket(quarantine).Get(k.bytes()) != nil {
+		return r, ErrInvalid
+	}
 	if raw := tx.Bucket(rows).Get(k.bytes()); raw != nil {
 		if err := read(raw, &r); err != nil {
 			return r, err
@@ -319,26 +325,13 @@ func enqueue(tx *bolt.Tx, r *Row, now time.Time, audit *Release) error {
 	r.State = Qualified
 	return put(tx.Bucket(queue), []byte(id), d)
 }
-func advance(tx *bolt.Tx, r *Row, now time.Time) error {
-	if r.State != Pending {
-		return nil
-	}
-	if !r.ValidUntil.After(r.Deadline) && !r.ValidUntil.After(now) {
-		r.State = Unverified
-		return nil
-	}
-	if now.After(r.Deadline) {
-		return enqueue(tx, r, r.Deadline, nil)
-	}
-	return nil
-}
 
 // Observe serializes source acceptance with expiry, qualification and operator release.
 func (s *Store) Observe(e Event, p Policy, now time.Time) (State, error) {
 	if p.Owner == Immediate || p.Owner == "" && (!p.Types.Allows(e.Source) || !p.CanConfirm || p.Seconds == 0 || e.Critical && p.CriticalSeconds == 0) {
 		return Immediate, nil
 	}
-	if (p.Owner != "" && p.Owner != Pending) || !e.Source.VerifiedScrape || e.Source.Type != "vmalert" || now.Year() < 1970 || now.Year() > 2200 || !e.Clear && (!e.ValidUntil.After(now) || e.ValidUntil.Sub(now) > 24*time.Hour) || !e.Key.valid() || e.Occurrence == 0 || e.Sequence == 0 || len(e.Payload) > 128<<10 {
+	if e.ConfirmedAt.After(now) || (p.Owner != "" && p.Owner != Pending) || !e.Source.VerifiedScrape || e.Source.Type != "vmalert" || now.Year() < 1970 || now.Year() > 2200 || !e.Clear && (!e.ValidUntil.After(now) || e.ValidUntil.Sub(now) > 24*time.Hour) || !e.Key.valid() || e.Occurrence == 0 || e.Sequence == 0 || len(e.Payload) > 128<<10 {
 		return "", ErrInvalid
 	}
 	e.Payload = bytes.Clone(e.Payload)
@@ -450,12 +443,13 @@ func transition(tx *bolt.Tx, r *Row, e Event, hash [32]byte, now time.Time) erro
 		if e.Continuous && (e.ResolvedAt.IsZero() || e.ResolvedAt.After(now) || e.ResolvedAt.Before(r.FirstSeen)) {
 			return ErrInvalid
 		}
+		if e.Continuous && !r.ConfirmedAt.IsZero() && !e.ResolvedAt.After(r.ConfirmedAt) {
+			return ErrConflict
+		}
 		if waiting(r.State) || r.State == Unverified {
 			qualified := e.Continuous && e.ResolvedAt.After(r.Deadline)
-			if !e.Continuous && r.State == Pending {
-				qualified = now.After(r.Deadline) && r.ValidUntil.After(r.Deadline)
-			}
-			if !e.Continuous && (r.State != Pending || !r.ValidUntil.After(now) && !r.ValidUntil.After(r.Deadline)) {
+
+			if !e.Continuous && now.After(r.Deadline) {
 				r.State = Unverified
 				r.Watermark = e.Sequence
 				r.WatermarkHash = hash
@@ -475,17 +469,11 @@ func transition(tx *bolt.Tx, r *Row, e Event, hash [32]byte, now time.Time) erro
 		}
 		return nil
 	}
-	if r.State == Pending && !r.ValidUntil.After(now) && !r.ValidUntil.After(r.Deadline) {
-		if !e.Continuous {
-			r.State = Unverified
-			r.Watermark = e.Sequence
-			r.WatermarkHash = hash
-			return nil
-		}
-		r.Event = e
-	}
-	if err := advance(tx, r, now); err != nil {
-		return err
+	if r.State == Pending && !e.Continuous && (!r.ValidUntil.After(now) || now.After(r.Deadline)) {
+		r.State = Unverified
+		r.Watermark = e.Sequence
+		r.WatermarkHash = hash
+		return nil
 	}
 	r.Event = e
 	r.Hash = hash
@@ -494,9 +482,16 @@ func transition(tx *bolt.Tx, r *Row, e Event, hash [32]byte, now time.Time) erro
 		if deadline.Before(r.Deadline) {
 			r.Deadline = deadline
 		}
-		if r.Deadline.Before(now) || r.Policy.CriticalSeconds == 0 {
+		if r.Policy.CriticalSeconds == 0 {
 			return enqueue(tx, r, now, nil)
 		}
+	}
+	if r.State == Pending && now.After(r.Deadline) {
+		if !e.Continuous || !e.ConfirmedAt.After(r.Deadline) {
+			r.State = Unverified
+			return nil
+		}
+		return enqueue(tx, r, now, nil)
 	}
 	return nil
 }
@@ -543,6 +538,12 @@ func (s *Store) Advance(now time.Time) error {
 			}
 			if err != nil {
 				diagnostic = err
+				if key.valid() && (err != ErrConflict || old.Key != key || old.State == "") {
+					if err := quarantineActive(tx, key.bytes()); err != nil {
+						return err
+					}
+					tx.OnCommit(func() { delete(s.hot, key); delete(s.marks, key) })
+				}
 				if old.Key == key && key.valid() && waiting(old.State) && err == ErrConflict {
 					suspect := old
 					suspect.State = Unverified
@@ -562,8 +563,9 @@ func (s *Store) Advance(now time.Time) error {
 			if r.State == Verifying && !now.Before(r.VerifyBy) {
 				r.State = Unverified
 			}
-			if err := advance(tx, &r, now); err != nil {
-				return err
+			if r.State == Pending {
+				// A timer is not evidence that the source was still firing.
+				r.State = Unverified
 			}
 			if err := s.save(tx, old, r); err != nil {
 				return err
@@ -624,6 +626,7 @@ func (s *Store) Active(scope string) ([]Row, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	var diagnostic error
 	var result []Row
 	err := s.db.View(func(tx *bolt.Tx) error {
 		prefix, _ := json.Marshal(scope)
@@ -632,20 +635,23 @@ func (s *Store) Active(scope string) ([]Row, error) {
 		for k, _ := c.Seek(prefix); bytes.HasPrefix(k, prefix); k, _ = c.Next() {
 			var key Key
 			if err := json.Unmarshal(k, &key); err != nil {
-				return err
+				diagnostic = err
+				continue
 			}
 			r, err := s.load(tx, key)
 			if err != nil {
-				return err
+				diagnostic = err
+				continue
 			}
 			if r.Scope != scope {
-				return ErrConflict
+				diagnostic = ErrConflict
+				continue
 			}
 			result = append(result, r)
 		}
 		return nil
 	})
-	return result, err
+	return result, errors.Join(diagnostic, err)
 }
 
 func (s *Store) group(tx *bolt.Tx, k, v []byte) ([]Delivery, error) {

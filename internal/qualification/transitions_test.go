@@ -26,6 +26,7 @@ func TestProofIndependentOfScheduler(t *testing.T) {
 		e.ValidUntil = at.Add(time.Minute)
 		e.Sequence++
 		e.Continuous = true
+		e.ConfirmedAt = at
 		state, err := s.Observe(e, Policy{Owner: Pending}, at)
 		require.NoError(t, err)
 		require.Equal(t, Qualified, state)
@@ -80,6 +81,7 @@ func TestAllRenewalsInMemory(t *testing.T) {
 	_, err = r.Observe(e, Policy{Owner: Pending}, n.Add(100*time.Second))
 	require.NoError(t, err)
 	require.NoError(t, r.Advance(n.Add(16*time.Minute)))
+	e = confirm(t, r, e, n.Add(16*time.Minute))
 	verify(Qualified, n.Add(17*time.Minute))
 	require.NoError(t, r.Ack(r.deliveries(t)[0].ID))
 	verify(Accepted, n.Add(18*time.Minute))
@@ -107,6 +109,7 @@ func TestReconcileBeforeRefire(t *testing.T) {
 	_, err := s.Observe(e, policy(), n)
 	require.NoError(t, err)
 	require.NoError(t, s.Advance(n.Add(16*time.Minute)))
+	e = confirm(t, s, e, n.Add(16*time.Minute))
 	require.NoError(t, s.Ack(s.deliveries(t)[0].ID))
 	next := e
 	next.Occurrence++
@@ -227,4 +230,104 @@ func TestReopenCorruption(t *testing.T) {
 	require.ErrorIs(t, r.Diagnostics(), ErrInvalid)
 	require.Len(t, r.rows(t), 1)
 	require.Equal(t, e.Key, r.rows(t)[0].Key)
+}
+
+func confirm(t *testing.T, s *Store, e Event, at time.Time) Event {
+	t.Helper()
+	e.Sequence++
+	e.ConfirmedAt = at
+	e.ValidUntil = at.Add(time.Hour)
+	e.Continuous = true
+	state, err := s.Observe(e, Policy{Owner: Pending}, at)
+	require.NoError(t, err)
+	require.Equal(t, Qualified, state)
+	return e
+}
+
+func TestDelayedClearAfterTick(t *testing.T) {
+	t.Parallel()
+	s, e, n := fixture(t)
+	_, err := s.Observe(e, policy(), n)
+	require.NoError(t, err)
+	at := n.Add(16 * time.Minute)
+	require.NoError(t, s.Advance(at))
+	require.Empty(t, s.deliveries(t))
+	e.Clear = true
+	e.Sequence++
+	e.Continuous = true
+	e.ResolvedAt = n.Add(15 * time.Minute)
+	state, err := s.Observe(e, Policy{Owner: Pending}, at)
+	require.NoError(t, err)
+	require.Equal(t, Discarded, state)
+	require.Empty(t, s.deliveries(t))
+}
+
+func TestMissingRowQuarantine(t *testing.T) {
+	t.Parallel()
+	s, e, n := fixture(t)
+	_, err := s.Observe(e, policy(), n)
+	require.NoError(t, err)
+	require.NoError(t, s.db.Update(func(tx *bolt.Tx) error { return tx.Bucket(rows).Delete(e.Key.bytes()) }))
+	r := restart(t, s, n)
+	r = restart(t, r, n.Add(time.Minute))
+	_, err = r.Observe(e, policy(), n.Add(time.Minute))
+	require.ErrorIs(t, err, ErrInvalid)
+	e.Resource = "healthy"
+	_, err = r.Observe(e, policy(), n.Add(time.Minute))
+	require.NoError(t, err)
+}
+
+func TestExpiredLeaseShortPulse(t *testing.T) {
+	t.Parallel()
+	s, e, n := fixture(t)
+	e.ValidUntil = n.Add(time.Minute)
+	_, err := s.Observe(e, policy(), n)
+	require.NoError(t, err)
+	e.Clear = true
+	e.Sequence++
+	state, err := s.Observe(e, Policy{Owner: Pending}, n.Add(2*time.Minute))
+	require.NoError(t, err)
+	require.Equal(t, Discarded, state)
+	require.Empty(t, s.rows(t))
+	require.Empty(t, s.deliveries(t))
+}
+
+func TestLiveQuarantine(t *testing.T) {
+	t.Parallel()
+	s, e, n := fixture(t)
+	s.limit = 2
+	for _, name := range []string{"good", "bad"} {
+		e.Resource = name
+		_, err := s.Observe(e, policy(), n)
+		require.NoError(t, err)
+	}
+	require.NoError(t, s.db.Update(func(tx *bolt.Tx) error { return tx.Bucket(rows).Put(e.Key.bytes(), []byte("bad")) }))
+	visible, err := s.Active(e.Scope)
+	require.ErrorIs(t, err, ErrInvalid)
+	require.Len(t, visible, 1)
+	require.ErrorIs(t, s.Advance(n.Add(16*time.Minute)), ErrInvalid)
+	_, err = s.Observe(e, policy(), n.Add(16*time.Minute))
+	require.ErrorIs(t, err, ErrInvalid)
+	require.Len(t, s.rows(t), 1)
+	e.Resource = "other"
+	_, err = s.Observe(e, policy(), n.Add(17*time.Minute))
+	require.NoError(t, err)
+}
+
+func TestContradictoryClear(t *testing.T) {
+	t.Parallel()
+	for _, ack := range []bool{true, false} {
+		s, e, n := fixture(t)
+		_, err := s.Observe(e, policy(), n)
+		require.NoError(t, err)
+		e = confirm(t, s, e, n.Add(16*time.Minute))
+		if ack {
+			require.NoError(t, s.Ack(s.deliveries(t)[0].ID))
+		}
+		e.Clear = true
+		e.ResolvedAt = n.Add(15 * time.Minute)
+		e.Sequence++
+		_, err = s.Observe(e, Policy{Owner: Pending}, n.Add(17*time.Minute))
+		require.ErrorIs(t, err, ErrConflict)
+	}
 }

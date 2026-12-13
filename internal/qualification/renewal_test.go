@@ -44,6 +44,7 @@ func TestNoRenewalWrites(t *testing.T) {
 	}
 	require.Equal(t, writes, s.db.Stats().TxStats.Write)
 	require.NoError(t, s.Advance(n.Add(2*time.Hour+time.Nanosecond)))
+	e = confirm(t, s, e, n.Add(2*time.Hour+time.Second))
 	require.Equal(t, e.Sequence, s.deliveries(t)[0].Sequence)
 }
 
@@ -76,6 +77,7 @@ func TestCrashAfterRenewals(t *testing.T) {
 	e.Sequence = 30
 	e.ValidUntil = n.Add(16 * time.Minute)
 	e.Continuous = true
+	e.ConfirmedAt = n.Add(15*time.Minute + 10*time.Second)
 	state, err := r.Observe(e, Policy{Owner: Pending}, n.Add(15*time.Minute+10*time.Second))
 	require.NoError(t, err)
 	require.Equal(t, Qualified, state)
@@ -104,6 +106,7 @@ func TestCorruptDeliveryIsolation(t *testing.T) {
 	_, err := s.Observe(e, policy(), n)
 	require.NoError(t, err)
 	require.NoError(t, s.Advance(n.Add(16*time.Minute)))
+	confirm(t, s, e, n.Add(16*time.Minute))
 	require.NoError(t, s.db.Update(func(tx *bolt.Tx) error { return tx.Bucket(queue).Put([]byte("!"), []byte("bad")) }))
 	out, err := s.Outbox(2)
 	require.ErrorIs(t, err, ErrInvalid)

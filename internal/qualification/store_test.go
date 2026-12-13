@@ -75,6 +75,7 @@ func TestRestartAC4(t *testing.T) {
 	require.Equal(t, Verifying, state)
 	e.Sequence++
 	e.Continuous = true
+	e.ConfirmedAt = now.Add(17 * time.Minute)
 	state, err = r.Observe(e, policy(), now.Add(17*time.Minute))
 	require.NoError(t, err)
 	require.Equal(t, Qualified, state)
