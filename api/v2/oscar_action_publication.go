@@ -253,7 +253,7 @@ func (o *nativeActionOwner) classifyResident(ctx context.Context, epoch uint64, 
 				return nil, reconcile // Nothing native is resident for this open episode.
 			}
 			expired := (ordinary || managedTimeout) && a.Resolved() && sameVariant(p.NativeVariant, variantOf(a))
-			if p.State != "firing" || (!successor && !expired) {
+			if !ordinaryReopen(*p, a) && (p.State != "firing" || (!successor && !expired)) {
 				return nil, reconcile
 			}
 			s, err := o.sourceSlot(ctx, a, false)
