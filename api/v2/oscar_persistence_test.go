@@ -156,7 +156,10 @@ func TestPersistenceCutoverAC1(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, c.ApplyConfig(base))
 	etag := p.etag()
+	refresh, err := p.begin(t.Context(), a)
+	require.NoError(t, err)
 	require.NoError(t, p.publish(c, etag, set))
+	require.NoError(t, refresh.Complete(a))
 	require.ErrorIs(t, p.publish(c, etag, set), errStale)
 	restored := newPersistence(dir)
 	restored.now = func() time.Time { return a.EndsAt.Add(time.Minute) }
@@ -169,6 +172,15 @@ func TestPersistenceCutoverAC1(t *testing.T) {
 	require.NoError(t, receipt.Complete(a))
 	require.Empty(t, *calls)
 	require.Empty(t, restored.records[identity(a)].ReceiptID)
+	a.EndsAt = p.now()
+	receipt, err = p.begin(t.Context(), a)
+	require.NoError(t, err)
+	require.NotNil(t, receipt.Accept)
+	require.NoError(t, receipt.Accept(a))
+	require.NoError(t, receipt.Complete(a))
+	afterClear := newPersistence(dir)
+	require.NoError(t, afterClear.load())
+	require.NotContains(t, afterClear.records, identity(a))
 }
 
 func TestPersistenceWireAC3(t *testing.T) {
@@ -351,6 +363,7 @@ func TestPersistenceOutageAC4(t *testing.T) {
 	require.False(t, receipt.Ready())
 	_, unknown := api.persistenceControls(a, *now)
 	require.True(t, unknown)
+	require.Equal(t, 1, p.status(true).(map[string]any)["unknown_count"])
 	unrelated := alert.New(model.Alert{Labels: model.LabelSet{"alertname": "Other"}, StartsAt: a.StartsAt, EndsAt: a.EndsAt}, *now, false)
 	receipt, err = p.begin(t.Context(), unrelated)
 	require.NoError(t, err)
@@ -494,6 +507,14 @@ func TestPersistenceReplayKeepsLatestProjectionAC4(t *testing.T) {
 	current, err := store.Get(a.Fingerprint())
 	require.NoError(t, err)
 	require.Equal(t, a.EndsAt, current.EndsAt)
+	clear := (*calls)[len(*calls)-1]
+	clear.Generation++
+	clear.Resolved = true
+	clear.Alert.EndsAt = src.now()
+	require.NoError(t, api.restorePersistence(t.Context(), clear))
+	current, err = store.Get(a.Fingerprint())
+	require.NoError(t, err)
+	require.True(t, current.Resolved())
 }
 
 func TestPersistenceReconcilesVerifiedStartupAC4(t *testing.T) {
@@ -593,4 +614,89 @@ func TestPersistenceReplayRetriesSkippedBatchAC4(t *testing.T) {
 	require.Len(t, recovered, 110)
 	require.Equal(t, 1, pages)
 	require.Equal(t, int64(1), p.term)
+}
+
+func TestPersistenceSeverityMissNoHandoffAC1(t *testing.T) {
+	api, a, _, calls := persistenceFixture(t)
+	p := api.persistence
+	for i := range p.active.Rules {
+		r := &p.active.Rules[i]
+		r.Matchers = append(r.Matchers, config.ManagedInhibitionMatcher{Label: "severity", Operator: "=", Value: "warning"})
+	}
+	require.NoError(t, p.active.Compile())
+	for range 2 {
+		receipt, err := p.begin(t.Context(), a)
+		require.NoError(t, err)
+		require.NoError(t, receipt.Complete(a))
+	}
+	require.Empty(t, *calls)
+}
+
+func TestPersistenceExpiryDuringAdmissionAC2(t *testing.T) {
+	api, a, now, calls := persistenceFixture(t)
+	p := api.persistence
+	receipt, err := p.begin(t.Context(), a)
+	require.NoError(t, err)
+	require.NoError(t, receipt.Accept(a))
+	*now = a.EndsAt.Add(time.Minute)
+	api.persistenceExpired(a)
+	require.NoError(t, receipt.Complete(a))
+	select {
+	case expired := <-p.expiry:
+		api.persistenceExpired(expired)
+	default:
+		t.Fatal("lost expiry")
+	}
+	require.Len(t, *calls, 4)
+	require.True(t, (*calls)[3].Resolved)
+}
+
+func TestPersistenceRestoreManagedMissAC1(t *testing.T) {
+	api, a, _, calls := persistenceFixture(t)
+	p := api.persistence
+	p.active = &config.PersistenceSet{}
+	a.ManagedMember = alert.ManagedMembership{Episode: "managed", Generation: 1}
+	receipt, err := p.admit(context.WithValue(t.Context(), persistenceRestore{}, true), a)
+	require.NoError(t, err)
+	if receipt.Complete != nil {
+		require.NoError(t, receipt.Complete(a))
+	}
+	require.Contains(t, p.records, "managed")
+	require.True(t, receipt.Ready == nil || receipt.Ready())
+	require.Empty(t, *calls)
+}
+
+func TestPersistenceVerifiedMissRepeatAC1(t *testing.T) {
+	api, a, _, calls := persistenceFixture(t)
+	p := api.persistence
+	p.active = &config.PersistenceSet{}
+	p.verified = false
+	for i := range 3 {
+		if i > 0 {
+			p.verified = true
+		}
+		receipt, err := p.begin(t.Context(), a)
+		require.NoError(t, err)
+		if receipt.Accept != nil {
+			require.NoError(t, receipt.Accept(a))
+		}
+		require.NoError(t, receipt.Complete(a))
+	}
+	require.Len(t, *calls, 4)
+}
+
+func TestPersistenceDurableBeforeActivationAC1(t *testing.T) {
+	api, _, _, _ := persistenceFixture(t)
+	p := api.persistence
+	c := config.NewCoordinator("", prometheus.NewRegistry(), promslog.NewNopLogger())
+	c.Subscribe(func(*config.Config) error { return nil })
+	cfg, err := config.Load("route:\n  receiver: good\nreceivers:\n- name: good\n")
+	require.NoError(t, err)
+	require.NoError(t, c.ApplyConfig(cfg))
+	require.NoError(t, os.Mkdir(filepath.Join(p.dir, "oscar-persistence.json"), 0700))
+	next := &config.PersistenceSet{Revision: 2, Rules: []config.PersistenceRule{}}
+	require.NoError(t, next.Compile())
+	require.Error(t, p.publish(c, p.etag(), next))
+	require.Equal(t, int64(1), p.active.Revision)
+	require.False(t, p.verified)
 }

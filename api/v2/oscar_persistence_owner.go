@@ -72,24 +72,7 @@ func (api *API) installPersistence() error {
 		return nil
 	}
 
-	store.SetPersistence(func(ctx context.Context, a *alert.Alert) (provider.PersistenceReceipt, error) {
-		if ctx.Value(persistenceRestore{}) != nil {
-			key, fp, start := identity(a), a.Fingerprint().String(), a.StartsAt
-			return provider.PersistenceReceipt{Ready: func() bool {
-				p.mu.RLock()
-				defer p.mu.RUnlock()
-				e, ok := p.records[key]
-				if !ok {
-					return false
-				}
-				if e.Fingerprint != fp || !e.StartsAt.Equal(start) || p.inflight[key] {
-					return false
-				}
-				return e.ReceiptID == "" || p.term > 0 && e.Term == p.term && e.Operation == "commit" && !e.Persistence.Unknown
-			}}, nil
-		}
-		return p.begin(ctx, a)
-	}, func(a *alert.Alert) {
+	store.SetPersistence(p.admit, func(a *alert.Alert) {
 		select {
 		case p.expiry <- a:
 		case <-o.store.ManagedShutdown():
@@ -121,9 +104,14 @@ func (api *API) wakePersistence() {
 func (api *API) persistenceExpired(a *alert.Alert) {
 	p := api.persistence
 	key := identity(a)
-	p.mu.RLock()
+	p.mu.Lock()
+	if p.inflight[key] {
+		p.expired[key] = a
+		p.mu.Unlock()
+		return
+	}
 	e, ok := p.records[key]
-	p.mu.RUnlock()
+	p.mu.Unlock()
 	if !ok || !e.StartsAt.Equal(a.StartsAt) || !a.EndsAt.Equal(e.Alert.EndsAt) || e.Fingerprint != a.Fingerprint().String() {
 		return
 	}
@@ -157,6 +145,11 @@ func (api *API) persistenceExpired(a *alert.Alert) {
 	p.mu.Lock()
 	current := p.records[key]
 	if !p.inflight[key] && current.StartsAt.Equal(a.StartsAt) && current.Fingerprint == e.Fingerprint && (current.Operation == "commit" && (current.Resolved || current.ReceiptID == "" && e.Generation == current.Generation)) {
+		if current.cutover && p.retireMiss(key) != nil {
+			p.mu.Unlock()
+			api.logger.Error("Failed to retire persistence miss")
+			return
+		}
 		delete(p.records, key)
 		p.serial++
 	}
@@ -319,17 +312,19 @@ func (api *API) restorePersistence(ctx context.Context, e persistenceEvent) erro
 	p.records[key] = e
 	p.serial++
 	p.mu.Unlock()
-	if e.Source == "direct" && !e.Resolved {
+	if e.Source == "direct" && p.current != nil {
 		if current, err := p.current(e.Alert.Fingerprint()); err == nil {
 			if !current.StartsAt.Equal(e.StartsAt) {
 				return errUnverified
 			}
-			if projectionMatches(current, e) {
+			if projectionMatches(current, e) && old.Incarnation == e.Incarnation && old.Generation == e.Generation {
 				return nil
 			}
+		} else if e.Resolved {
+			return nil
 		}
 		a := alert.New(e.Alert, p.now(), false)
-		if err := api.alerts.Put(context.WithValue(ctx, persistenceRestore{}, true), a); err != nil {
+		if err := api.alerts.Put(context.WithValue(ctx, persistenceRestore{}, e), a); err != nil {
 			return err
 		}
 		current, err := p.current(a.Fingerprint())
@@ -415,4 +410,36 @@ func (api *API) replayJournal(ctx context.Context, term int64, name string) erro
 		return err
 	}
 	return nil
+}
+
+func (p *nativePersistence) admit(ctx context.Context, a *alert.Alert) (provider.PersistenceReceipt, error) {
+	if ctx.Value(persistenceRestore{}) != nil {
+		key, fp, start := identity(a), a.Fingerprint().String(), a.StartsAt
+		restored, direct := ctx.Value(persistenceRestore{}).(persistenceEvent)
+		if !direct {
+			p.mu.RLock()
+			_, known := p.records[key]
+			term := p.term
+			p.mu.RUnlock()
+			if !known {
+				if term == 0 {
+					return provider.PersistenceReceipt{}, errUnverified
+				}
+				return p.begin(ctx, a)
+			}
+		}
+		return provider.PersistenceReceipt{Ready: func() bool {
+			p.mu.RLock()
+			defer p.mu.RUnlock()
+			e, ok := p.records[key]
+			if !ok || direct && (e.Incarnation != restored.Incarnation || e.Resolved != restored.Resolved || !projectionMatches(a, e)) {
+				return false
+			}
+			if e.Fingerprint != fp || !e.StartsAt.Equal(start) || p.inflight[key] {
+				return false
+			}
+			return e.ReceiptID == "" || p.term > 0 && e.Term == p.term && e.Operation == "commit" && !e.Persistence.Unknown
+		}}, nil
+	}
+	return p.begin(ctx, a)
 }

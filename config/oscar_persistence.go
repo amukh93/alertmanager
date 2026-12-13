@@ -136,22 +136,19 @@ func (s *PersistenceSet) Match(labels model.LabelSet) []PersistenceRule {
 }
 
 // PublishPersistence serializes an independent policy overlay with base reloads.
-func (c *Coordinator) PublishPersistence(dir string, apply func(func([]byte, func() error) error) error) error {
+func (c *Coordinator) PublishPersistence(dir string, apply func(func([]byte, func(func() error) error) error) error) error {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 	if dir == "" || c.base == nil || len(c.subscribers) != 1 {
 		return errors.New("managed runtime unavailable")
 	}
-	return apply(func(data []byte, activate func() error) error {
+	return apply(func(data []byte, activate func(func() error) error) error {
 		m := &managedOverlay{path: filepath.Join(dir, "oscar-persistence.json")}
 		name, err := m.prepareBytes(data)
 		if err != nil {
 			return err
 		}
 		defer os.Remove(name)
-		if err := activate(); err != nil {
-			return err
-		}
-		return m.persist(name)
+		return activate(func() error { return m.persist(name) })
 	})
 }

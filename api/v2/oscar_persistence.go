@@ -42,6 +42,7 @@ type persistenceDecision struct {
 }
 
 type persistenceEvent struct {
+	cutover           bool
 	original          *persistenceEvent
 	ManagedGeneration int64               `json:"managed_generation,omitempty"`
 	Operation         string              `json:"operation"`
@@ -61,6 +62,10 @@ type persistenceEvent struct {
 }
 
 type nativePersistence struct {
+	snapshot      string
+	changing      map[string]bool
+	nextSweep     time.Time
+	expired       map[string]*alert.Alert
 	ownerRestored bool
 	replaying     map[string]bool
 	verify        []persistenceEvent
@@ -94,7 +99,7 @@ func newPersistence(dir string) *nativePersistence {
 	return &nativePersistence{
 		active: empty, runtime: uuid.NewString(), dir: dir, now: time.Now,
 		replaying: map[string]bool{}, records: map[string]persistenceEvent{}, inflight: map[string]bool{},
-		expiry: make(chan *alert.Alert, 65536), wake: make(chan struct{}, 1),
+		changing: map[string]bool{}, expired: map[string]*alert.Alert{}, expiry: make(chan *alert.Alert, 65536), wake: make(chan struct{}, 1),
 	}
 }
 
@@ -163,8 +168,17 @@ func (p *nativePersistence) prepareTransition(a *alert.Alert, expected string) (
 		return persistenceEvent{}, errUnverified
 	}
 	now := p.now().UTC()
+	if !p.nextSweep.After(now) {
+		p.nextSweep = now.Add(time.Hour)
+		for k, m := range p.records {
+			if m.cutover && !p.inflight[k] && !m.Alert.EndsAt.Add(120*time.Hour).After(now) {
+				delete(p.records, k)
+				p.serial++
+			}
+		}
+	}
 	old, exists := p.records[key]
-	if !exists && len(p.records)+len(p.inflight) >= 65536 {
+	if !exists && len(p.records)+len(p.changing) >= 65536 {
 		return persistenceEvent{}, errors.New("persistence capacity exhausted")
 	}
 	managed := a.ManagedMember.Episode != ""
@@ -192,6 +206,14 @@ func (p *nativePersistence) prepareTransition(a *alert.Alert, expected string) (
 	if exists && old.Resolved && !resolved && managed {
 		return persistenceEvent{}, errStale
 	}
+	// A verified startup miss may already own History work. Keep its
+	// receipt through clear, but exact resends need no new owner transition.
+	if exists && !managed && !resolved && !old.Resolved && old.Operation == "commit" &&
+		old.ReceiptID != "" && !old.Persistence.Unknown && len(old.Persistence.Rules) == 0 &&
+		p.term > 0 && old.Term == p.term && projectionMatches(a, old) {
+		p.inflight[key] = true
+		return old, nil
+	}
 	e := old
 	overlapMiss := exists && !old.Resolved && old.ReceiptID == "" && a.StartsAt.Before(old.Alert.EndsAt) && a.EndsAt.After(old.StartsAt)
 	if !exists || !managed && !old.StartsAt.Equal(a.StartsAt) && !overlapMiss {
@@ -200,7 +222,14 @@ func (p *nativePersistence) prepareTransition(a *alert.Alert, expected string) (
 			e.Source = "managed"
 		}
 		if !resolved {
-			rules := p.active.Candidates(a.Labels)
+			// Direct severity is part of the fingerprint. Only a managed episode
+			// can change severity without entering a new binding.
+			var rules []config.PersistenceRule
+			if managed {
+				rules = p.active.Candidates(a.Labels)
+			} else {
+				rules = p.active.Match(a.Labels)
+			}
 			e.Persistence = persistenceDecision{Revision: p.active.Revision, Digest: p.active.Digest, AdmittedAt: now, Rules: rules, Unknown: p.broken || !p.verified}
 		}
 	}
@@ -228,6 +257,11 @@ func (p *nativePersistence) prepareTransition(a *alert.Alert, expected string) (
 		}
 		e.ReceiptID = uuid.NewString()
 		e.Persistence.evaluate(a.Labels)
+	}
+	// Ordinary refreshes retain the same pinned identity. Only changes
+	// affecting the cutover snapshot need to serialize with publication.
+	if !exists || old.Fingerprint != e.Fingerprint || !old.StartsAt.Equal(e.StartsAt) || old.Resolved != e.Resolved || old.Persistence.Unknown || (old.ReceiptID == "") != (e.ReceiptID == "") {
+		p.changing[key] = true
 	}
 	p.inflight[key] = true
 	return e, nil
@@ -293,7 +327,29 @@ func (p *nativePersistence) beginTransition(ctx context.Context, a *alert.Alert,
 	if err != nil {
 		return provider.PersistenceReceipt{}, err
 	}
-	release := func() { p.mu.Lock(); delete(p.inflight, key); p.mu.Unlock() }
+	release := func() {
+		p.mu.Lock()
+		delete(p.inflight, key)
+		delete(p.changing, key)
+		expired := p.expired[key]
+		delete(p.expired, key)
+		p.mu.Unlock()
+		if expired != nil {
+			p.expiry <- expired
+		}
+	}
+	if e.Operation == "commit" {
+		return provider.PersistenceReceipt{
+			Ready: p.guard(key, e.Incarnation, false),
+			Accept: func(stored *alert.Alert) error {
+				if !projectionMatches(stored, e) {
+					return errStale
+				}
+				return nil
+			},
+			Complete: func(*alert.Alert) error { release(); return nil },
+		}, nil
+	}
 	var reserveErr error
 	if e.ReceiptID != "" {
 		if p.restrictions != nil {
@@ -315,8 +371,20 @@ func (p *nativePersistence) beginTransition(ctx context.Context, a *alert.Alert,
 		}
 	}
 	var receipt provider.PersistenceReceipt
+	if e.cutover && e.Resolved {
+		receipt.Accept = func(stored *alert.Alert) error {
+			if !stored.ResolvedAt(p.now()) && stored.ManagedOperationKind != "clear" {
+				return errStale
+			}
+			if err := p.retireMiss(key); err != nil {
+				return err
+			}
+			e.cutover = false
+			return nil
+		}
+	}
 	if e.ReceiptID != "" {
-		receipt.Ready = p.guard(key, e.Incarnation)
+		receipt.Ready = p.guard(key, e.Incarnation, e.Resolved)
 		receipt.Accept = func(stored *alert.Alert) error {
 			e.Operation = "commit"
 			e.Alert = stored.Alert
@@ -357,8 +425,12 @@ func (p *nativePersistence) beginTransition(ctx context.Context, a *alert.Alert,
 				e.Operation = "unconfirmed"
 				p.debt.Store(true)
 			}
+			if p.changing[key] {
+				p.serial++
+			} else {
+				e.cutover = p.records[key].cutover
+			}
 			p.records[key] = e
-			p.serial++
 			p.highWater = max(p.highWater, len(p.records))
 			p.mu.Unlock()
 			if e.Resolved && e.ReceiptID != "" {
@@ -376,11 +448,11 @@ func (p *nativePersistence) beginTransition(ctx context.Context, a *alert.Alert,
 	return receipt, nil
 }
 
-func (p *nativePersistence) guard(key, incarnation string) func() bool {
+func (p *nativePersistence) guard(key, incarnation string, resolved bool) func() bool {
 	return func() bool {
 		p.mu.RLock()
 		defer p.mu.RUnlock()
 		e := p.records[key]
-		return p.term != 0 && p.term == e.Term && !p.inflight[key] && e.Operation == "commit" && e.Incarnation == incarnation && !e.Persistence.Unknown
+		return p.term != 0 && p.term == e.Term && !p.inflight[key] && e.Operation == "commit" && e.Incarnation == incarnation && e.Resolved == resolved && !e.Persistence.Unknown
 	}
 }

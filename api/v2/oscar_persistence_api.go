@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/prometheus/alertmanager/alert"
 	"github.com/prometheus/alertmanager/config"
 )
@@ -26,8 +28,9 @@ type persistenceMiss struct {
 	Generation       int64
 }
 type persistenceOverlay struct {
-	Set    config.PersistenceSet
-	Misses map[string]persistenceMiss
+	Snapshot string
+	Set      config.PersistenceSet
+	Misses   map[string]persistenceMiss
 }
 
 func (p *nativePersistence) load() error {
@@ -42,6 +45,17 @@ func (p *nativePersistence) load() error {
 	if len(data) > 32<<20 || json.Unmarshal(data, &disk) != nil || disk.Set.Compile() != nil || len(disk.Misses) > 65536 {
 		return errUnverified
 	}
+	if disk.Snapshot != "" && !managedUUID.MatchString(disk.Snapshot) {
+		return errUnverified
+	}
+	p.snapshot = disk.Snapshot
+	retired, err := os.ReadFile(p.retirementPath())
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	for _, key := range strings.Fields(string(retired)) {
+		delete(disk.Misses, key)
+	}
 	p.active = &disk.Set
 	p.durable = disk.Set.Revision
 	for key, m := range disk.Misses {
@@ -49,7 +63,7 @@ func (p *nativePersistence) load() error {
 		if !m.EndsAt.Add(120 * time.Hour).After(p.now()) {
 			continue
 		}
-		e := persistenceEvent{Operation: "commit", Generation: m.Generation, StartsAt: m.StartsAt, Fingerprint: m.Fingerprint, Source: "direct"}
+		e := persistenceEvent{cutover: true, Operation: "commit", Generation: m.Generation, StartsAt: m.StartsAt, Fingerprint: m.Fingerprint, Source: "direct"}
 		e.Alert.EndsAt = m.EndsAt
 		if key != m.Fingerprint {
 			e.Source = "managed"
@@ -66,7 +80,7 @@ func (p *nativePersistence) etag() string {
 
 func (p *nativePersistence) publish(c *config.Coordinator, etag string, set *config.PersistenceSet) error {
 	var verify []persistenceEvent
-	err := c.PublishPersistence(p.dir, func(save func([]byte, func() error) error) error {
+	err := c.PublishPersistence(p.dir, func(save func([]byte, func(func() error) error) error) error {
 		if p.compatible != nil && !p.compatible() {
 			return errUnverified
 		}
@@ -75,12 +89,12 @@ func (p *nativePersistence) publish(c *config.Coordinator, etag string, set *con
 			p.mu.RUnlock()
 			return errStale
 		}
-		if len(p.inflight) > 0 || p.term == 0 {
+		if len(p.changing) > 0 || p.term == 0 {
 			p.mu.RUnlock()
 			return errUnverified
 		}
 		serial, term := p.serial, p.term
-		disk := persistenceOverlay{Set: *set, Misses: map[string]persistenceMiss{}}
+		disk := persistenceOverlay{Snapshot: uuid.NewString(), Set: *set, Misses: map[string]persistenceMiss{}}
 		for k, e := range p.records {
 			if e.Persistence.Unknown && !e.Resolved && e.Operation == "commit" && set.Revision == e.Persistence.Revision && set.Digest == e.Persistence.Digest {
 				verify = append(verify, e)
@@ -94,24 +108,33 @@ func (p *nativePersistence) publish(c *config.Coordinator, etag string, set *con
 		if err != nil || len(data) > 32<<20 {
 			return errUnverified
 		}
-		err = save(data, func() error {
+		err = save(data, func(persist func() error) error {
 			p.mu.Lock()
 			defer p.mu.Unlock()
-			if serial != p.serial || len(p.inflight) > 0 || term != p.term {
+			if serial != p.serial || len(p.changing) > 0 || term != p.term {
 				return errUnverified
+			}
+			// No new admission can observe the revision until the staged overlay
+			// and its directory entry are durable.
+			if err := persist(); err != nil {
+				p.broken = true
+				p.verified = false
+				return err
+			}
+			_ = os.Remove(p.retirementPath())
+			p.snapshot = disk.Snapshot
+			for key := range disk.Misses {
+				e := p.records[key]
+				e.cutover = true
+				p.records[key] = e
 			}
 			p.active = set
 			p.verify = verify
 			p.verified = true
 			p.broken = false
-			p.durable = -1
+			p.durable = set.Revision
 			return nil
 		})
-		if err == nil {
-			p.mu.Lock()
-			p.durable = set.Revision
-			p.mu.Unlock()
-		}
 		return err
 	})
 	return err
@@ -148,7 +171,7 @@ func (p *nativePersistence) status(ready bool) any {
 	var oldest *time.Time
 	unknown := 0
 	for _, e := range p.records {
-		if e.ReceiptID == "" || e.Resolved || e.Term == p.term && p.term != 0 && !e.Persistence.Unknown {
+		if e.ReceiptID == "" || e.Operation == "commit" && (e.Resolved || e.Term == p.term && p.term != 0 && !e.Persistence.Unknown) {
 			continue
 		}
 		unknown++
@@ -326,4 +349,31 @@ func (api *API) ValidatePersistenceConfig(cfg *config.Config) error {
 		return errors.New("persistence requires authenticated OSCAR receivers")
 	}
 	return nil
+}
+
+// A snapshot contains at most one open miss per key. Append each retirement
+// once, then compact the log when the next overlay replaces that snapshot.
+func (p *nativePersistence) retirementPath() string {
+	return filepath.Join(p.dir, "retired-"+p.snapshot+".log")
+}
+func (p *nativePersistence) retireMiss(key string) error {
+	f, err := os.OpenFile(p.retirementPath(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	if _, err = f.WriteString(key + "\n"); err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	d, err := os.Open(p.dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
