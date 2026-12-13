@@ -27,7 +27,18 @@ type persistenceMiss struct {
 	StartsAt, EndsAt time.Time
 	Generation       int64
 }
+
+// Closed intervals from verified local activations only. Gaps stay unknown.
+type persistenceEpoch struct {
+	Since, Until time.Time
+	Set          config.PersistenceSet
+	Digest       string
+}
+
+const maxEpochs = 4
+
 type persistenceOverlay struct {
+	History  []persistenceEpoch
 	Snapshot string
 	Set      config.PersistenceSet
 	Misses   map[string]persistenceMiss
@@ -48,6 +59,17 @@ func (p *nativePersistence) load() error {
 	if disk.Snapshot != "" && !managedUUID.MatchString(disk.Snapshot) {
 		return errUnverified
 	}
+	if len(disk.History) > maxEpochs {
+		return errUnverified
+	}
+	for i := range disk.History {
+		h := &disk.History[i]
+		if !h.Since.Before(h.Until) || h.Set.Compile() != nil || h.Set.Digest != h.Digest ||
+			h.Set.Revision >= disk.Set.Revision || i > 0 && (disk.History[i-1].Until.After(h.Since) || disk.History[i-1].Set.Revision >= h.Set.Revision) {
+			return errUnverified
+		}
+	}
+	p.history = disk.History
 	p.snapshot = disk.Snapshot
 	retired, err := os.ReadFile(p.retirementPath())
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -79,26 +101,35 @@ func (p *nativePersistence) etag() string {
 }
 
 func (p *nativePersistence) publish(c *config.Coordinator, etag string, set *config.PersistenceSet) error {
-	var verify []persistenceEvent
+
 	err := c.PublishPersistence(p.dir, func(save func([]byte, func(func() error) error) error) error {
 		if p.compatible != nil && !p.compatible() {
 			return errUnverified
 		}
+		// Writers take precedence over new first bindings. Existing owner
+		// handoffs and callback readiness never hold this gate.
+		p.cutoverGate.Lock()
+		defer p.cutoverGate.Unlock()
 		p.mu.RLock()
 		if etag != p.etag() || set.Revision < p.active.Revision || set.Revision == p.active.Revision && set.Digest != p.active.Digest {
 			p.mu.RUnlock()
 			return errStale
 		}
-		if len(p.changing) > 0 || p.term == 0 {
+		if p.term == 0 {
 			p.mu.RUnlock()
 			return errUnverified
 		}
-		serial, term := p.serial, p.term
+		term := p.term
 		disk := persistenceOverlay{Snapshot: uuid.NewString(), Set: *set, Misses: map[string]persistenceMiss{}}
-		for k, e := range p.records {
-			if e.Persistence.Unknown && !e.Resolved && e.Operation == "commit" && set.Revision == e.Persistence.Revision && set.Digest == e.Persistence.Digest {
-				verify = append(verify, e)
+		disk.History = p.history
+		now := p.now().UTC()
+		if p.verified && p.active.Revision < set.Revision && !p.since.IsZero() && p.since.Before(now) {
+			disk.History = append(append([]persistenceEpoch{}, p.history...), persistenceEpoch{p.since, now, *p.active, p.active.Digest})
+			if len(disk.History) > maxEpochs {
+				disk.History = disk.History[1:]
 			}
+		}
+		for k, e := range p.records {
 			if !e.Resolved && e.ReceiptID == "" && e.Alert.EndsAt.Add(120*time.Hour).After(p.now()) {
 				disk.Misses[k] = persistenceMiss{e.Fingerprint, e.StartsAt, e.Alert.EndsAt, e.Generation}
 			}
@@ -109,30 +140,43 @@ func (p *nativePersistence) publish(c *config.Coordinator, etag string, set *con
 			return errUnverified
 		}
 		err = save(data, func(persist func() error) error {
-			p.mu.Lock()
-			defer p.mu.Unlock()
-			if serial != p.serial || len(p.changing) > 0 || term != p.term {
-				return errUnverified
-			}
-			// No new admission can observe the revision until the staged overlay
-			// and its directory entry are durable.
+			// File sync does not block status, eligibility or completion.
 			if err := persist(); err != nil {
+				p.mu.Lock()
 				p.broken = true
 				p.verified = false
+				p.mu.Unlock()
 				return err
 			}
 			_ = os.Remove(p.retirementPath())
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			p.history = disk.History
+			if !p.verified || p.active.Revision != set.Revision {
+				p.since = p.now().UTC()
+				if n := len(p.history); n > 0 && p.since.Before(p.history[n-1].Until) {
+					p.since = p.history[n-1].Until
+				}
+			}
 			p.snapshot = disk.Snapshot
 			for key := range disk.Misses {
-				e := p.records[key]
+				e, ok := p.records[key]
+				if !ok || e.ReceiptID != "" {
+					continue
+				}
 				e.cutover = true
 				p.records[key] = e
 			}
 			p.active = set
-			p.verify = verify
-			p.verified = true
+			p.verified = term == p.term
 			p.broken = false
 			p.durable = set.Revision
+			if !p.verified {
+				return errUnverified
+			}
+			for key, e := range p.records {
+				p.queueVerification(key, e)
+			}
 			return nil
 		})
 		return err
@@ -140,14 +184,46 @@ func (p *nativePersistence) publish(c *config.Coordinator, etag string, set *con
 	return err
 }
 
-// Reconcile only authenticated matching revisions, outside the publication transaction.
+// Called under p.mu. A different snapshot needs positive evidence at
+// the original admission instant. A later policy cannot fill an unknown gap.
+func (p *nativePersistence) evidence(e persistenceEvent) *config.PersistenceSet {
+	d := e.Persistence
+	if !p.verified || !d.Unknown || e.Resolved {
+		return nil
+	}
+	for i := range p.history {
+		h := &p.history[i]
+		if !d.AdmittedAt.Before(h.Since) && d.AdmittedAt.Before(h.Until) {
+			return &h.Set
+		}
+	}
+	if d.Revision == p.active.Revision && d.Digest == p.active.Digest {
+		return p.active
+	}
+	return nil
+}
+
+func (p *nativePersistence) queueVerification(key string, e persistenceEvent) {
+	if e.Operation == "commit" && !p.inflight[key] && p.evidence(e) != nil {
+		p.verify[key] = true
+	} else {
+		delete(p.verify, key)
+	}
+}
+
+// Resolve the latest generation, including any refresh in flight at cutover.
 func (p *nativePersistence) verifyBindings(ctx context.Context) {
 	p.mu.Lock()
-	n := min(32, len(p.verify))
-	verify := p.verify[:n]
-	p.verify = p.verify[n:]
-	if len(p.verify) == 0 {
-		p.verify = nil
+	verify := make([]persistenceEvent, 0, 32)
+	for key := range p.verify {
+		delete(p.verify, key)
+		e := p.records[key]
+		if !p.inflight[key] && p.evidence(e) != nil {
+			verify = append(verify, e)
+		}
+		if len(verify) == 32 {
+			break
+		}
 	}
 	p.mu.Unlock()
 	for _, e := range verify {

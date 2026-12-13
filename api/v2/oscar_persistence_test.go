@@ -378,7 +378,10 @@ func TestPersistenceUnverifiedEmptyStartupAC4(t *testing.T) {
 	_, a, _, _ := persistenceFixture(t)
 	p := newPersistence(t.TempDir())
 	require.NoError(t, p.load())
-	e, err := p.prepareTransition(a, "")
+	e, held, err := p.prepareTransition(a, "")
+	if held {
+		p.cutoverGate.RUnlock()
+	}
 	require.NoError(t, err)
 	require.True(t, e.Persistence.Unknown)
 	require.NotEmpty(t, e.ReceiptID)
@@ -395,7 +398,10 @@ func TestPersistencePreCutoverOverlapAC1(t *testing.T) {
 	require.NoError(t, receipt.Complete(a))
 	p.active = set
 	a.StartsAt = a.StartsAt.Add(time.Nanosecond)
-	e, err := p.prepareTransition(a, "")
+	e, held, err := p.prepareTransition(a, "")
+	if held {
+		p.cutoverGate.RUnlock()
+	}
 	require.NoError(t, err)
 	require.Empty(t, e.ReceiptID)
 }
@@ -699,4 +705,255 @@ func TestPersistenceDurableBeforeActivationAC1(t *testing.T) {
 	require.Error(t, p.publish(c, p.etag(), next))
 	require.Equal(t, int64(1), p.active.Revision)
 	require.False(t, p.verified)
+}
+
+func persistenceCoordinator(t *testing.T) *config.Coordinator {
+	t.Helper()
+	c := config.NewCoordinator("", prometheus.NewRegistry(), promslog.NewNopLogger())
+	c.Subscribe(func(*config.Config) error { return nil })
+	cfg, err := config.Load("route:\n  receiver: good\nreceivers:\n- name: good\n")
+	require.NoError(t, err)
+	require.NoError(t, c.ApplyConfig(cfg))
+	return c
+}
+
+func TestPersistencePublishDuringUnverifiedRefreshAC1(t *testing.T) {
+	api, a, _, _ := persistenceFixture(t)
+	p := api.persistence
+	p.verified = false
+	first, err := p.begin(t.Context(), a)
+	require.NoError(t, err)
+	require.NoError(t, first.Accept(a))
+	require.NoError(t, first.Complete(a))
+	a.EndsAt = a.EndsAt.Add(time.Minute)
+	refresh, err := p.begin(t.Context(), a)
+	require.NoError(t, err)
+	c := persistenceCoordinator(t)
+	done := make(chan error, 1)
+	go func() { done <- p.publish(c, p.etag(), p.active) }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("owner blocked first publication")
+	}
+	p.verifyBindings(t.Context())
+	require.NoError(t, refresh.Accept(a))
+	require.NoError(t, refresh.Complete(a))
+	p.verifyBindings(t.Context())
+	require.True(t, refresh.Ready())
+	require.Equal(t, a.EndsAt, p.records[identity(a)].Alert.EndsAt)
+}
+
+func TestPersistenceRenewPreviouslyUnknownMissAC1(t *testing.T) {
+	api, a, now, calls := persistenceFixture(t)
+	p := api.persistence
+	p.active = &config.PersistenceSet{Rules: []config.PersistenceRule{}}
+	require.NoError(t, p.active.Compile())
+	p.verified = false
+	apply := func() {
+		r, err := p.begin(t.Context(), a)
+		require.NoError(t, err)
+		require.NoError(t, r.Accept(a))
+		require.NoError(t, r.Complete(a))
+	}
+	apply()
+	require.NoError(t, p.publish(persistenceCoordinator(t), p.etag(), p.active))
+	p.verifyBindings(t.Context())
+	verified := p.records[identity(a)]
+	require.False(t, verified.Persistence.Unknown)
+	require.Len(t, *calls, 4)
+	for range 10 {
+		a.EndsAt = a.EndsAt.Add(time.Minute)
+		apply()
+	}
+	require.Len(t, *calls, 4)
+	// A refused renewal may have staged a file. Its previous accepted end
+	// must remain authoritative before and after an interrupted replacement.
+	rejected := *a
+	rejected.EndsAt = a.EndsAt.Add(time.Hour)
+	reservation, err := p.begin(t.Context(), &rejected)
+	require.NoError(t, err)
+	latest := verified
+	require.NoError(t, p.restoreExtension(&latest))
+	require.Equal(t, a.EndsAt, latest.Alert.EndsAt)
+	require.NoError(t, reservation.Complete(nil))
+	key := identity(a)
+	require.Equal(t, verified.ReceiptID, p.records[key].ReceiptID)
+	require.Equal(t, a.EndsAt, p.records[key].Alert.EndsAt)
+	recovered := newPersistence(p.dir)
+	require.NoError(t, recovered.load())
+	replacement := &API{persistence: recovered}
+	verified.Term++
+	require.NoError(t, replacement.restorePersistence(t.Context(), verified))
+	require.Equal(t, a.EndsAt, recovered.records[key].Alert.EndsAt)
+	verified.Resolved = true
+	verified.Alert.EndsAt = *now
+	verified.Generation++
+	require.NoError(t, replacement.restorePersistence(t.Context(), verified))
+	require.Equal(t, *now, recovered.records[key].Alert.EndsAt)
+	a.EndsAt = *now
+	apply()
+	require.Len(t, *calls, 6)
+	require.True(t, (*calls)[5].Resolved)
+	require.NoFileExists(t, p.extensionPath(verified))
+	orphan := p.extensionPath(verified)
+	require.NoError(t, os.WriteFile(orphan, []byte("torn"), 0600))
+	verified.Resolved = false
+	require.ErrorIs(t, p.restoreExtension(&verified), errUnverified)
+	require.NoError(t, p.pruneExtension(filepath.Base(orphan)))
+	require.NoFileExists(t, orphan)
+}
+
+func TestPersistenceSameStartOrdinaryReopenAC2(t *testing.T) {
+	api, a, now, calls := persistenceFixture(t)
+	p := api.persistence
+	rules := p.active
+	p.active = &config.PersistenceSet{}
+	for range 2 {
+		r, err := p.begin(t.Context(), a)
+		require.NoError(t, err)
+		require.NoError(t, r.Complete(a))
+		a.EndsAt = *now
+	}
+	require.Empty(t, *calls)
+	*now = now.Add(time.Minute)
+	a.EndsAt = now.Add(time.Hour)
+	p.active = rules
+	r, err := p.begin(t.Context(), a)
+	require.NoError(t, err)
+	require.Len(t, *calls, 1)
+	require.NoError(t, r.Accept(a))
+	require.NoError(t, r.Complete(a))
+	require.Equal(t, *now, p.records[identity(a)].Persistence.AdmittedAt)
+	a.EndsAt = *now
+	r, err = p.begin(t.Context(), a)
+	require.NoError(t, err)
+	require.NoError(t, r.Accept(a))
+	require.NoError(t, r.Complete(a))
+	a.EndsAt = now.Add(time.Hour)
+	_, err = p.begin(t.Context(), a)
+	require.ErrorIs(t, err, errStale)
+}
+
+func TestPersistenceHistoricalRevisionAC4(t *testing.T) {
+	api, a, now, _ := persistenceFixture(t)
+	p := api.persistence
+	c := persistenceCoordinator(t)
+	p.verified = false
+	require.NoError(t, p.publish(c, p.etag(), p.active))
+	first := p.active
+	*now = now.Add(time.Minute)
+	at := *now
+	*now = now.Add(time.Minute)
+	next := &config.PersistenceSet{Revision: 2, Rules: []config.PersistenceRule{}}
+	require.NoError(t, next.Compile())
+	require.NoError(t, p.publish(c, p.etag(), next))
+	replacement := newPersistence(p.dir)
+	require.NoError(t, replacement.load())
+	replacement.term = 2
+	replacement.now = p.now
+	replacement.send = p.send
+	stale := persistenceEvent{Source: "direct", Fingerprint: a.Fingerprint().String(), StartsAt: a.StartsAt, Alert: a.Alert, Generation: 1, Term: 2,
+		Operation: "commit", Incarnation: "00000000-0000-4000-8000-000000000003", ReceiptID: "00000000-0000-4000-8000-000000000004",
+		Persistence: persistenceDecision{Revision: 0, Unknown: true, AdmittedAt: at}}
+	require.NoError(t, (&API{persistence: replacement}).restorePersistence(t.Context(), stale))
+	require.NoError(t, replacement.publish(c, replacement.etag(), replacement.active))
+	replacement.verifyBindings(t.Context())
+	bound := replacement.records[identity(a)].Persistence
+	require.False(t, bound.Unknown)
+	require.Equal(t, first.Digest, bound.Digest)
+	require.Equal(t, at, bound.AdmittedAt)
+	require.Len(t, bound.Pending, 2)
+	stale.Persistence.AdmittedAt = at.Add(-2 * time.Minute)
+	require.Nil(t, replacement.evidence(stale))
+	stale.Persistence.AdmittedAt = *now
+	require.Nil(t, replacement.evidence(stale))
+}
+
+func TestPersistenceManagedMaintenanceRestoresMissAC4(t *testing.T) {
+	api, _, _, calls := persistenceFixture(t)
+	p := api.persistence
+	store, err := mem.NewAlerts(t.Context(), time.Hour, 0, nil, promslog.NewNopLogger(), eventrecorder.NopRecorder(), prometheus.NewRegistry(), nil)
+	require.NoError(t, err)
+	defer store.Close()
+	store.EnableManaged()
+	store.SetPersistence(p.admit, func(*alert.Alert) {})
+	raw, err := os.ReadFile("testdata/managed_operation_v1.json")
+	require.NoError(t, err)
+	var fixture struct{ Valid map[string]any }
+	require.NoError(t, json.Unmarshal(raw, &fixture))
+	fixture.Valid["kind"] = "raise"
+	fixture.Valid["clear_at"] = ""
+	signed, err := json.Marshal(fixture.Valid)
+	require.NoError(t, err)
+	key, err := boundKey(signed)
+	require.NoError(t, err)
+	now := p.now()
+	a := alert.New(model.Alert{Labels: model.LabelSet{"alertname": "unmatched", "alert_type": "problem"}, StartsAt: now.Add(-time.Minute), EndsAt: now.Add(time.Hour)}, now, false)
+	slot := &ownerSlot{Operation: signed, Projection: snapshot(a), Generation: 1, Execution: "11111111-1111-4111-8111-111111111111"}
+	row := ownerState{State: "open", Phase: "ack", Key: key, Identity: signed, Generation: 1, Current: slot}
+	client := managedTestClient(t, "http", "")
+	client.http.Transport = ownerTransport(func(r *http.Request) (*http.Response, error) {
+		data, err := json.Marshal(row)
+		require.NoError(t, err)
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(data))}, nil
+	})
+	owner := &managedOwner{store: store, client: client, gates: map[string]*managedGate{}}
+	p.term = 0
+	require.ErrorIs(t, owner.maintainEpisode(t.Context(), key, true), errUnverified)
+	_, err = store.Get(a.Fingerprint())
+	require.Error(t, err)
+	p.term = 1
+	require.NoError(t, owner.maintainEpisode(t.Context(), key, true))
+	current, err := store.Get(a.Fingerprint())
+	require.NoError(t, err)
+	require.True(t, current.PersistenceReady == nil || current.PersistenceReady())
+	require.Contains(t, p.records, key)
+	require.Empty(t, *calls)
+}
+
+func TestPersistenceStableRefreshDuringPublicationAC1(t *testing.T) {
+	api, a, _, _ := persistenceFixture(t)
+	p := api.persistence
+	p.active = &config.PersistenceSet{}
+	first, err := p.begin(t.Context(), a)
+	require.NoError(t, err)
+	require.NoError(t, first.Complete(a))
+	p.cutoverGate.Lock()
+	defer p.cutoverGate.Unlock()
+	done := make(chan error, 1)
+	go func() {
+		r, err := p.begin(t.Context(), a)
+		if err == nil {
+			err = r.Complete(a)
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("stable refresh blocked on publication")
+	}
+}
+
+func TestPersistenceManagedTerminalRetirementAC2(t *testing.T) {
+	api, a, now, calls := persistenceFixture(t)
+	p := api.persistence
+	a.ManagedMember = alert.ManagedMembership{Episode: "source", Generation: 5}
+	r, err := p.begin(t.Context(), a)
+	require.NoError(t, err)
+	require.NoError(t, r.Accept(a))
+	require.NoError(t, r.Complete(a))
+	retired := *a
+	retired.ManagedMember.Generation--
+	retired.EndsAt = *now
+	api.persistenceExpired(&retired)
+	require.Len(t, *calls, 2)
+	retired.ManagedMember.Generation++
+	api.persistenceExpired(&retired)
+	require.Len(t, *calls, 4)
+	require.True(t, (*calls)[3].Resolved)
+	require.Empty(t, p.records)
 }

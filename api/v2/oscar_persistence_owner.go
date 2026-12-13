@@ -112,7 +112,11 @@ func (api *API) persistenceExpired(a *alert.Alert) {
 	}
 	e, ok := p.records[key]
 	p.mu.Unlock()
-	if !ok || !e.StartsAt.Equal(a.StartsAt) || !a.EndsAt.Equal(e.Alert.EndsAt) || e.Fingerprint != a.Fingerprint().String() {
+	// Operator retirement updates EndsAt in the provider's ordered batch
+	// without a new source admission. Only its exact managed stamp qualifies.
+	retired := e.Source == "managed" && a.ManagedMember.Generation == e.ManagedGeneration &&
+		a.ResolvedAt(p.now()) && a.EndsAt.Before(e.Alert.EndsAt)
+	if !ok || !e.StartsAt.Equal(a.StartsAt) || !retired && !a.EndsAt.Equal(e.Alert.EndsAt) || e.Fingerprint != a.Fingerprint().String() {
 		return
 	}
 	if p.current != nil {
@@ -142,18 +146,29 @@ func (api *API) persistenceExpired(a *alert.Alert) {
 			return
 		}
 	}
+	p.cutoverGate.RLock()
+	defer p.cutoverGate.RUnlock()
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	current := p.records[key]
-	if !p.inflight[key] && current.StartsAt.Equal(a.StartsAt) && current.Fingerprint == e.Fingerprint && (current.Operation == "commit" && (current.Resolved || current.ReceiptID == "" && e.Generation == current.Generation)) {
-		if current.cutover && p.retireMiss(key) != nil {
-			p.mu.Unlock()
+	if p.inflight[key] || !current.StartsAt.Equal(a.StartsAt) || current.Fingerprint != e.Fingerprint || current.Operation != "commit" ||
+		!current.Resolved && (current.ReceiptID != "" || current.Generation != e.Generation) {
+		return
+	}
+	if current.cutover {
+		p.inflight[key] = true
+		p.mu.Unlock()
+		err := p.retireMiss(key)
+		p.mu.Lock()
+		delete(p.inflight, key)
+		delete(p.expired, key)
+		if err != nil {
 			api.logger.Error("Failed to retire persistence miss")
 			return
 		}
-		delete(p.records, key)
-		p.serial++
 	}
-	p.mu.Unlock()
+	delete(p.records, key)
+	delete(p.verify, key)
 }
 
 // The managed owner loop is the sole term acquirer and journal replayer.
@@ -187,6 +202,9 @@ func (api *API) syncPersistence(ctx context.Context, version int, ownerTerm int6
 	p.term = p.claimed
 	term = p.term
 	p.mu.Unlock()
+	if err := p.retryExtensions(); err != nil {
+		return err
+	}
 	p.verifyBindings(ctx)
 	select {
 	case <-p.wake:
@@ -262,6 +280,12 @@ func (api *API) recoverPersistence(ctx context.Context, term int64) error {
 		p.debt.Store(true)
 	}
 	for _, file := range names {
+		if strings.HasPrefix(file, "renewal-") {
+			if err := p.pruneExtension(file); err != nil {
+				return err
+			}
+			continue
+		}
 		if !strings.HasPrefix(file, "persistence-") || !strings.HasSuffix(file, ".json") {
 			continue
 		}
@@ -283,6 +307,9 @@ func (api *API) restorePersistence(ctx context.Context, e persistenceEvent) erro
 	p := api.persistence
 	if !managedUUID.MatchString(e.Incarnation) || !managedUUID.MatchString(e.ReceiptID) || e.Generation < 1 || e.Fingerprint != e.Alert.Fingerprint().String() || !e.StartsAt.Equal(e.Alert.StartsAt) {
 		return errUnverified
+	}
+	if err := p.restoreExtension(&e); err != nil {
+		return err
 	}
 	set := config.PersistenceSet{Revision: e.Persistence.Revision, Rules: e.Persistence.Rules}
 	if len(set.Rules) > 0 {
@@ -310,7 +337,7 @@ func (api *API) restorePersistence(ctx context.Context, e persistenceEvent) erro
 		return errUnverified
 	}
 	p.records[key] = e
-	p.serial++
+	p.queueVerification(key, e)
 	p.mu.Unlock()
 	if e.Source == "direct" && p.current != nil {
 		if current, err := p.current(e.Alert.Fingerprint()); err == nil {

@@ -63,34 +63,37 @@ type persistenceEvent struct {
 
 type nativePersistence struct {
 	snapshot      string
-	changing      map[string]bool
+	cutoverGate   sync.RWMutex
+	history       []persistenceEpoch
+	since         time.Time
 	nextSweep     time.Time
 	expired       map[string]*alert.Alert
 	ownerRestored bool
 	replaying     map[string]bool
-	verify        []persistenceEvent
+	verify        map[string]bool
 	expiry        chan *alert.Alert
 	scan          *os.File
 	compatible    func() bool
 	claimed       int64
 	debt          atomic.Bool
-	serial        uint64
-	broken        bool
-	current       func(model.Fingerprint) (*alert.Alert, error)
-	mu            sync.RWMutex
-	active        *config.PersistenceSet
-	verified      bool
-	durable       int64
-	term          int64
-	runtime       string
-	dir           string
-	now           func() time.Time
-	send          func(context.Context, persistenceEvent) error
-	restrictions  func(context.Context, *alert.Alert) (bool, bool, error)
-	records       map[string]persistenceEvent
-	inflight      map[string]bool
-	highWater     int
-	wake          chan struct{}
+	unsynced      atomic.Bool
+
+	broken       bool
+	current      func(model.Fingerprint) (*alert.Alert, error)
+	mu           sync.RWMutex
+	active       *config.PersistenceSet
+	verified     bool
+	durable      int64
+	term         int64
+	runtime      string
+	dir          string
+	now          func() time.Time
+	send         func(context.Context, persistenceEvent) error
+	restrictions func(context.Context, *alert.Alert) (bool, bool, error)
+	records      map[string]persistenceEvent
+	inflight     map[string]bool
+	highWater    int
+	wake         chan struct{}
 }
 
 func newPersistence(dir string) *nativePersistence {
@@ -99,7 +102,7 @@ func newPersistence(dir string) *nativePersistence {
 	return &nativePersistence{
 		active: empty, runtime: uuid.NewString(), dir: dir, now: time.Now,
 		replaying: map[string]bool{}, records: map[string]persistenceEvent{}, inflight: map[string]bool{},
-		changing: map[string]bool{}, expired: map[string]*alert.Alert{}, expiry: make(chan *alert.Alert, 65536), wake: make(chan struct{}, 1),
+		verify: map[string]bool{}, expired: map[string]*alert.Alert{}, expiry: make(chan *alert.Alert, 65536), wake: make(chan struct{}, 1),
 	}
 }
 
@@ -159,26 +162,46 @@ func (api *API) persistenceControls(a *alert.Alert, now time.Time) ([]persistenc
 var errUnverified = errors.New("persistence authority unavailable")
 var errStale = errors.New("stale persistence transition")
 
-// prepare pins a miss as well as a match. Publication and admission use the same lock.
-func (p *nativePersistence) prepareTransition(a *alert.Alert, expected string) (persistenceEvent, error) {
+// Existing firing identities never wait for publication IO. A new or
+// changed miss holds the reader gate until the provider confirms its outcome.
+// A selected member releases the gate before journal or network IO.
+func (p *nativePersistence) prepareTransition(a *alert.Alert, expected string) (persistenceEvent, bool, error) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	now := p.now().UTC()
+	old, exists := p.records[identity(a)]
+	if exists && !old.Resolved && old.StartsAt.Equal(a.StartsAt) && old.Fingerprint == a.Fingerprint().String() &&
+		!a.ResolvedAt(now) && a.ManagedOperationKind != "clear" && (!old.cutover || old.Alert.EndsAt.Add(120*time.Hour).After(now)) {
+		e, err := p.prepareLocked(a, expected, now)
+		p.mu.Unlock()
+		return e, false, err
+	}
+	p.mu.Unlock()
+	p.cutoverGate.RLock()
+	p.mu.Lock()
+	e, err := p.prepareLocked(a, expected, p.now().UTC())
+	p.mu.Unlock()
+	held := err == nil && e.ReceiptID == ""
+	if !held {
+		p.cutoverGate.RUnlock()
+	}
+	return e, held, err
+}
+
+func (p *nativePersistence) prepareLocked(a *alert.Alert, expected string, now time.Time) (persistenceEvent, error) {
 	key := identity(a)
 	if p.inflight[key] || p.replaying[key] {
 		return persistenceEvent{}, errUnverified
 	}
-	now := p.now().UTC()
 	if !p.nextSweep.After(now) {
 		p.nextSweep = now.Add(time.Hour)
 		for k, m := range p.records {
 			if m.cutover && !p.inflight[k] && !m.Alert.EndsAt.Add(120*time.Hour).After(now) {
 				delete(p.records, k)
-				p.serial++
 			}
 		}
 	}
 	old, exists := p.records[key]
-	if !exists && len(p.records)+len(p.changing) >= 65536 {
+	if !exists && len(p.records)+len(p.inflight) >= 65536 {
 		return persistenceEvent{}, errors.New("persistence capacity exhausted")
 	}
 	managed := a.ManagedMember.Episode != ""
@@ -207,16 +230,16 @@ func (p *nativePersistence) prepareTransition(a *alert.Alert, expected string) (
 		return persistenceEvent{}, errStale
 	}
 	// A verified startup miss may already own History work. Keep its
-	// receipt through clear, but exact resends need no new owner transition.
+	// receipt through clear. Lease extensions need no new owner transition.
 	if exists && !managed && !resolved && !old.Resolved && old.Operation == "commit" &&
 		old.ReceiptID != "" && !old.Persistence.Unknown && len(old.Persistence.Rules) == 0 &&
-		p.term > 0 && old.Term == p.term && projectionMatches(a, old) {
+		p.term > 0 && old.Term == p.term && renewalMatches(a, old) {
 		p.inflight[key] = true
 		return old, nil
 	}
 	e := old
 	overlapMiss := exists && !old.Resolved && old.ReceiptID == "" && a.StartsAt.Before(old.Alert.EndsAt) && a.EndsAt.After(old.StartsAt)
-	if !exists || !managed && !old.StartsAt.Equal(a.StartsAt) && !overlapMiss {
+	if !exists || !managed && (old.Resolved && !resolved || !old.StartsAt.Equal(a.StartsAt) && !overlapMiss) {
 		e = persistenceEvent{Source: "direct", EpisodeKey: a.ManagedMember.Episode}
 		if managed {
 			e.Source = "managed"
@@ -247,8 +270,14 @@ func (p *nativePersistence) prepareTransition(a *alert.Alert, expected string) (
 		old.Operation = "commit"
 		e.original = &old
 	}
-	if p.verified && e.Persistence.Unknown && e.Persistence.Revision == p.active.Revision && e.Persistence.Digest == p.active.Digest {
+	if proof := p.evidence(e); proof != nil {
 		e.Persistence.Unknown = false
+		e.Persistence.Revision = proof.Revision
+		e.Persistence.Digest = proof.Digest
+		e.Persistence.Rules = proof.Match(a.Labels)
+		if managed {
+			e.Persistence.Rules = proof.Candidates(a.Labels)
+		}
 	}
 	e.Operation = "reserve"
 	if e.ReceiptID != "" || len(e.Persistence.Rules) > 0 || e.Persistence.Unknown {
@@ -257,11 +286,6 @@ func (p *nativePersistence) prepareTransition(a *alert.Alert, expected string) (
 		}
 		e.ReceiptID = uuid.NewString()
 		e.Persistence.evaluate(a.Labels)
-	}
-	// Ordinary refreshes retain the same pinned identity. Only changes
-	// affecting the cutover snapshot need to serialize with publication.
-	if !exists || old.Fingerprint != e.Fingerprint || !old.StartsAt.Equal(e.StartsAt) || old.Resolved != e.Resolved || old.Persistence.Unknown || (old.ReceiptID == "") != (e.ReceiptID == "") {
-		p.changing[key] = true
 	}
 	p.inflight[key] = true
 	return e, nil
@@ -288,11 +312,22 @@ func (p *nativePersistence) journal(e persistenceEvent) error {
 		}
 		e = *e.original
 	}
-	f, err := os.CreateTemp(p.dir, ".persistence-*")
+	name, err := p.stagePersistence(data)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
+	defer os.Remove(name)
+	if err = os.Rename(name, p.receiptPath(e)); err != nil {
+		return err
+	}
+	return p.syncDirectory()
+}
+
+func (p *nativePersistence) stagePersistence(data []byte) (string, error) {
+	f, err := os.CreateTemp(p.dir, ".persistence-*")
+	if err != nil {
+		return "", err
+	}
 	if _, err = f.Write(data); err == nil {
 		err = f.Sync()
 	}
@@ -300,11 +335,13 @@ func (p *nativePersistence) journal(e persistenceEvent) error {
 		err = closeErr
 	}
 	if err != nil {
-		return err
+		_ = os.Remove(f.Name())
+		return "", err
 	}
-	if err = os.Rename(f.Name(), p.receiptPath(e)); err != nil {
-		return err
-	}
+	return f.Name(), nil
+}
+
+func (p *nativePersistence) syncDirectory() error {
 	dir, err := os.Open(p.dir)
 	if err != nil {
 		return err
@@ -323,32 +360,26 @@ func (p *nativePersistence) begin(ctx context.Context, a *alert.Alert) (provider
 }
 func (p *nativePersistence) beginTransition(ctx context.Context, a *alert.Alert, expected string) (provider.PersistenceReceipt, error) {
 	key := identity(a)
-	e, err := p.prepareTransition(a, expected)
+	e, held, err := p.prepareTransition(a, expected)
 	if err != nil {
 		return provider.PersistenceReceipt{}, err
 	}
 	release := func() {
 		p.mu.Lock()
 		delete(p.inflight, key)
-		delete(p.changing, key)
+		p.queueVerification(key, p.records[key])
 		expired := p.expired[key]
 		delete(p.expired, key)
 		p.mu.Unlock()
+		if held {
+			p.cutoverGate.RUnlock()
+		}
 		if expired != nil {
 			p.expiry <- expired
 		}
 	}
 	if e.Operation == "commit" {
-		return provider.PersistenceReceipt{
-			Ready: p.guard(key, e.Incarnation, false),
-			Accept: func(stored *alert.Alert) error {
-				if !projectionMatches(stored, e) {
-					return errStale
-				}
-				return nil
-			},
-			Complete: func(*alert.Alert) error { release(); return nil },
-		}, nil
+		return p.renewal(e, a.EndsAt, release)
 	}
 	var reserveErr error
 	if e.ReceiptID != "" {
@@ -421,18 +452,20 @@ func (p *nativePersistence) beginTransition(ctx context.Context, a *alert.Alert,
 		}
 		if stored != nil {
 			p.mu.Lock()
+			prior := p.records[key]
 			if reserveErr != nil {
 				e.Operation = "unconfirmed"
 				p.debt.Store(true)
 			}
-			if p.changing[key] {
-				p.serial++
-			} else {
+			if !held && e.ReceiptID == "" {
 				e.cutover = p.records[key].cutover
 			}
 			p.records[key] = e
 			p.highWater = max(p.highWater, len(p.records))
 			p.mu.Unlock()
+			if reserveErr == nil && prior.Source == "direct" && prior.ReceiptID != "" && !prior.Persistence.Unknown && len(prior.Persistence.Rules) == 0 {
+				_ = os.Remove(p.extensionPath(prior))
+			}
 			if e.Resolved && e.ReceiptID != "" {
 				select {
 				case p.wake <- struct{}{}:
