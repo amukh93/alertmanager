@@ -16,46 +16,53 @@ var vmSource = Source{Type: "vmalert", VerifiedScrape: true}
 
 func TestRealVMRefresh(t *testing.T) {
 	t.Parallel()
-	raw, err := os.ReadFile("testdata/vmalert.json")
-	require.NoError(t, err)
-	var a []struct {
-		VMAlert
-		Time    float64
-		Blocked bool
+	for _, tc := range []struct {
+		file    string
+		seconds int
+	}{{"vmalert.json", 3}, {"vmalert30.json", 90}} {
+		t.Run(tc.file, func(t *testing.T) {
+			raw, err := os.ReadFile("testdata/" + tc.file)
+			require.NoError(t, err)
+			var a []struct {
+				VMAlert
+				Time    float64
+				Blocked bool
+			}
+			require.NoError(t, json.Unmarshal(raw, &a))
+			require.Len(t, a, 7)
+			at := func(i int) time.Time { return time.UnixMicro(int64(a[i].Time * 1e6)).UTC() }
+			s, e, _ := fixture(t)
+			p := policy()
+			p.Seconds = tc.seconds
+			state, err := s.ObserveVMAlert(e.Key, vmSource, a[0].VMAlert, p, at(0))
+			require.NoError(t, err)
+			require.Equal(t, Pending, state)
+			writes := s.db.Stats().TxStats.Write
+			_, err = s.ObserveVMAlert(e.Key, vmSource, a[1].VMAlert, p, at(1))
+			require.NoError(t, err)
+			require.Equal(t, writes, s.db.Stats().TxStats.Write)
+			require.True(t, a[2].Blocked && a[3].Blocked)
+			r := restart(t, s, at(3))
+			require.NoError(t, r.Advance(at(4)))
+			require.Empty(t, r.deliveries(t))
+			state, err = r.ObserveVMAlert(e.Key, vmSource, a[4].VMAlert, p, at(4))
+			require.NoError(t, err)
+			require.Equal(t, Qualified, state)
+			require.Equal(t, at(0), r.deliveries(t)[0].FirstSeen)
+			_, err = r.ObserveVMAlert(e.Key, vmSource, a[5].VMAlert, p, at(5))
+			require.NoError(t, err)
+			pair := r.deliveries(t)
+			require.Len(t, pair, 2)
+			require.True(t, pair[1].Clear)
+			for _, d := range pair {
+				require.NoError(t, r.Ack(d.ID))
+			}
+			state, err = r.ObserveVMAlert(e.Key, vmSource, a[6].VMAlert, p, at(6))
+			require.NoError(t, err)
+			require.Equal(t, Pending, state)
+			require.Equal(t, at(6), r.rows(t)[0].FirstSeen)
+		})
 	}
-	require.NoError(t, json.Unmarshal(raw, &a))
-	require.Len(t, a, 7)
-	at := func(i int) time.Time { return time.UnixMicro(int64(a[i].Time * 1e6)).UTC() }
-	s, e, _ := fixture(t)
-	p := policy()
-	p.Seconds = 3
-	state, err := s.ObserveVMAlert(e.Key, vmSource, a[0].VMAlert, p, at(0))
-	require.NoError(t, err)
-	require.Equal(t, Pending, state)
-	writes := s.db.Stats().TxStats.Write
-	_, err = s.ObserveVMAlert(e.Key, vmSource, a[1].VMAlert, p, at(1))
-	require.NoError(t, err)
-	require.Equal(t, writes, s.db.Stats().TxStats.Write)
-	require.True(t, a[2].Blocked && a[3].Blocked)
-	r := restart(t, s, at(3))
-	require.NoError(t, r.Advance(at(4)))
-	require.Empty(t, r.deliveries(t))
-	state, err = r.ObserveVMAlert(e.Key, vmSource, a[4].VMAlert, p, at(4))
-	require.NoError(t, err)
-	require.Equal(t, Qualified, state)
-	require.Equal(t, at(0), r.deliveries(t)[0].FirstSeen)
-	_, err = r.ObserveVMAlert(e.Key, vmSource, a[5].VMAlert, p, at(5))
-	require.NoError(t, err)
-	pair := r.deliveries(t)
-	require.Len(t, pair, 2)
-	require.True(t, pair[1].Clear)
-	for _, d := range pair {
-		require.NoError(t, r.Ack(d.ID))
-	}
-	state, err = r.ObserveVMAlert(e.Key, vmSource, a[6].VMAlert, p, at(6))
-	require.NoError(t, err)
-	require.Equal(t, Pending, state)
-	require.Equal(t, at(6), r.rows(t)[0].FirstSeen)
 }
 
 func TestVMRecovery(t *testing.T) {
@@ -148,4 +155,95 @@ func TestVMUntrustedNeverWaits(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, Immediate, state)
 	}
+}
+
+func TestVMSupersededByBypass(t *testing.T) {
+	t.Parallel()
+	for _, reason := range []string{"disabled", "critical", "disabled-restart"} {
+		s, e, n := fixture(t)
+		a := VMAlert{StartsAt: n, EndsAt: n.Add(time.Hour)}
+		_, err := s.ObserveVMAlert(e.Key, vmSource, a, policy(), n)
+		require.NoError(t, err)
+		if reason == "disabled-restart" {
+			s = restart(t, s, n.Add(14*time.Minute))
+		}
+		next := a
+		next.StartsAt = n.Add(14 * time.Minute)
+		next.EndsAt = next.StartsAt.Add(2 * time.Minute)
+		p := Policy{}
+		if reason == "critical" {
+			p = policy()
+			next.Critical = true
+		}
+		state, err := s.ObserveVMAlert(e.Key, vmSource, next, p, next.StartsAt)
+		require.NoError(t, err)
+		require.Equal(t, Immediate, state)
+		require.Empty(t, s.rows(t))
+		a.EndsAt = a.EndsAt.Add(time.Minute)
+		_, err = s.ObserveVMAlert(e.Key, vmSource, a, policy(), n.Add(16*time.Minute))
+		require.ErrorIs(t, err, ErrStale)
+		require.Empty(t, s.deliveries(t))
+	}
+}
+
+func TestVMMissingClear(t *testing.T) {
+	t.Parallel()
+	for _, accepted := range []bool{true, false} {
+		s, e, n := fixture(t)
+		a := VMAlert{StartsAt: n, EndsAt: n.Add(time.Minute)}
+		_, err := s.ObserveVMAlert(e.Key, vmSource, a, policy(), n)
+		require.NoError(t, err)
+		at := n.Add(16 * time.Minute)
+		a.EndsAt = at.Add(time.Minute)
+		_, err = s.ObserveVMAlert(e.Key, vmSource, a, policy(), at)
+		require.NoError(t, err)
+		if accepted {
+			require.NoError(t, s.Ack(s.deliveries(t)[0].ID))
+		}
+		next := VMAlert{StartsAt: at.Add(time.Minute), EndsAt: at.Add(4 * time.Minute)}
+		for range 2 {
+			_, err = s.ObserveVMAlert(e.Key, vmSource, next, policy(), at.Add(2*time.Minute))
+			var prior *PriorOccurrence
+			require.ErrorAs(t, err, &prior)
+		}
+		out := s.deliveries(t)
+		require.True(t, out[len(out)-1].Superseded)
+		for _, d := range out {
+			require.NoError(t, s.Ack(d.ID))
+		}
+		state, err := s.ObserveVMAlert(e.Key, vmSource, next, policy(), at.Add(2*time.Minute))
+		require.NoError(t, err)
+		require.Equal(t, Pending, state)
+	}
+}
+
+func TestVMKnownDuplicate(t *testing.T) {
+	t.Parallel()
+	s, e, n := fixture(t)
+	a := VMAlert{StartsAt: n, EndsAt: n.Add(time.Minute)}
+	_, err := s.ObserveVMAlert(e.Key, vmSource, a, policy(), n)
+	require.NoError(t, err)
+	a.EndsAt = n.Add(20 * time.Minute)
+	state, err := s.ObserveVMAlert(e.Key, vmSource, a, policy(), n.Add(16*time.Minute))
+	require.NoError(t, err)
+	require.Equal(t, Qualified, state)
+	a.EndsAt = n.Add(21 * time.Minute)
+	_, err = s.ObserveVMAlert(e.Key, vmSource, a, policy(), n.Add(17*time.Minute))
+	require.NoError(t, err)
+	_, err = s.ObserveVMAlert(e.Key, vmSource, a, policy(), n.Add(22*time.Minute))
+	require.ErrorIs(t, err, ErrStale)
+	require.Len(t, s.deliveries(t), 1)
+}
+
+func TestVMPolicyChange(t *testing.T) {
+	t.Parallel()
+	s, e, n := fixture(t)
+	a := VMAlert{StartsAt: n, EndsAt: n.Add(time.Minute)}
+	_, err := s.ObserveVMAlert(e.Key, vmSource, a, policy(), n)
+	require.NoError(t, err)
+	a.EndsAt = n.Add(30 * time.Second)
+	state, err := s.ObserveVMAlert(e.Key, vmSource, a, Policy{}, n.Add(31*time.Second))
+	require.NoError(t, err)
+	require.Equal(t, Discarded, state)
+	require.Empty(t, s.rows(t))
 }

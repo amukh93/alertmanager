@@ -74,6 +74,7 @@ type Event struct {
 	// ResolvedAt is authoritative source evidence for a replayed clear.
 	ResolvedAt                  time.Time
 	Clear, Continuous, Critical bool
+	Superseded                  bool
 	ValidUntil                  time.Time
 	Payload                     []byte
 }
@@ -133,7 +134,8 @@ type Delivery struct {
 
 // Store serializes transitions and keeps outbound commands in the same transaction.
 type Store struct {
-	marks map[Key]mark
+	vmHeld sync.Map
+	marks  map[Key]mark
 
 	db     *bolt.DB
 	path   string
@@ -299,6 +301,13 @@ func (s *Store) save(tx *bolt.Tx, old, r Row) error {
 	}
 	tx.OnCommit(func() {
 		delete(s.marks, r.Key)
+		if !r.StartsAt.IsZero() {
+			if held(r.State) {
+				s.vmHeld.Store(r.Key, r.Occurrence)
+			} else {
+				s.vmHeld.Delete(r.Key)
+			}
+		}
 		if r.State == Pending {
 			s.hot[r.Key] = r
 		} else {
@@ -360,7 +369,11 @@ func (s *Store) Observe(e Event, p Policy, now time.Time) (State, error) {
 		r := old
 		if !e.StartsAt.IsZero() {
 			if err := s.observeVM(tx, &r, e, p, now, hash); err != nil {
-				return err
+				var prior *PriorOccurrence
+				if !errors.As(err, &prior) || !r.Superseded || old.Superseded {
+					return err
+				}
+				diagnostic = err
 			}
 			result = r.State
 			return s.save(tx, old, r)
@@ -566,7 +579,7 @@ func (s *Store) Advance(now time.Time) error {
 					if err := quarantineActive(tx, key.bytes()); err != nil {
 						return err
 					}
-					tx.OnCommit(func() { delete(s.hot, key); delete(s.marks, key) })
+					tx.OnCommit(func() { delete(s.hot, key); delete(s.marks, key); s.vmHeld.Delete(key) })
 				}
 				if old.Key == key && validTimerKey && waiting(old.State) && errors.Is(err, ErrConflict) && index.Get(old.timer()) == nil {
 					suspect := old

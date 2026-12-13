@@ -37,7 +37,7 @@ func (s *Store) Retire(key Key, through uint64) error {
 		if err := tx.Bucket(activeIndex).Delete(key.bytes()); err != nil {
 			return err
 		}
-		tx.OnCommit(func() { delete(s.marks, key) })
+		tx.OnCommit(func() { delete(s.marks, key); s.vmHeld.Delete(key) })
 		return removeRecord(tx.Bucket(rows), key.bytes())
 	})
 }

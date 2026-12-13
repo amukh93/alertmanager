@@ -25,11 +25,15 @@ type VMAlert struct {
 // original policy for a bound occurrence and the current policy on a new start.
 // The lease end orders refreshes. It is not evidence of a future firing.
 func (s *Store) ObserveVMAlert(key Key, source Source, a VMAlert, p Policy, now time.Time) (State, error) {
-	if !source.VerifiedScrape || source.Type != "vmalert" || p.Owner == Immediate {
+	if !source.VerifiedScrape || source.Type != "vmalert" {
 		return Immediate, nil
 	}
-	if p.Owner == "" && (!p.Types.Allows(source) || p.Seconds == 0 || a.Critical && p.CriticalSeconds == 0) {
-		return Immediate, nil
+	if p.Owner == Immediate || p.Owner == "" && (!p.Types.Allows(source) || p.Seconds == 0 || a.Critical && p.CriticalSeconds == 0) {
+		if start, ok := s.vmHeld.Load(key); ok && a.StartsAt.Unix() > 0 && a.StartsAt.Year() <= 2200 && start == uint64(a.StartsAt.UnixNano()) {
+			p.Owner = Pending
+		} else {
+			return s.bypassVM(key, a.StartsAt, now)
+		}
 	}
 	if a.StartsAt.Unix() <= 0 || a.StartsAt.Year() > 2200 || a.StartsAt.After(now) || a.EndsAt.Before(a.StartsAt) || a.EndsAt.Year() > 2200 {
 		return "", ErrInvalid
@@ -56,7 +60,19 @@ func (s *Store) observeVM(tx *bolt.Tx, r *Row, e Event, p Policy, now time.Time,
 	}
 	if e.Occurrence > r.Occurrence {
 		if r.State == Qualified || r.State == Accepted {
-			return &PriorOccurrence{r.Occurrence, r.State}
+			prior := &PriorOccurrence{r.Occurrence, r.State}
+			if !r.Clear && !e.Clear {
+				// A later firing proves replacement, not the time the old alert cleared.
+				// Deliver a distinct terminal marker, with no invented resolution time.
+				r.Clear = true
+				r.Superseded = true
+				r.Sequence = math.MaxUint64
+				r.Payload = nil
+				if err := enqueue(tx, r, now, nil); err != nil {
+					return err
+				}
+			}
+			return prior
 		}
 		if e.Clear {
 			return ErrStale
@@ -75,7 +91,7 @@ func (s *Store) observeVM(tx *bolt.Tx, r *Row, e Event, p Policy, now time.Time,
 		return ErrStale
 	}
 	if e.Clear {
-		if e.ValidUntil.Equal(r.ValidUntil) {
+		if e.ValidUntil.Equal(r.ValidUntil) || uint64(e.ValidUntil.UnixNano()) == r.Watermark {
 			return ErrStale
 		}
 		r.Event = e
@@ -115,4 +131,37 @@ func (s *Store) observeVM(tx *bolt.Tx, r *Row, e Event, p Policy, now time.Time,
 		return enqueue(tx, r, now, nil)
 	}
 	return nil
+}
+
+// bypassVM does not open a transaction for an ordinary, unbound resource.
+// A newer trusted firing also ends any older wait on that resource. Such a
+// write retires only the previous wait, never storing the bypassing event.
+func (s *Store) bypassVM(key Key, start, now time.Time) (State, error) {
+	if _, ok := s.vmHeld.Load(key); !ok {
+		return Immediate, nil
+	}
+	if start.IsZero() || start.After(now) {
+		return "", ErrInvalid
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	err := s.db.Update(func(tx *bolt.Tx) error {
+		old, err := s.load(tx, key)
+		if err != nil {
+			return err
+		}
+		if old.StartsAt.IsZero() || !held(old.State) {
+			return nil
+		}
+		if !start.After(old.StartsAt) {
+			return ErrStale
+		}
+		next := old
+		next.State = Discarded
+		return s.save(tx, old, next)
+	})
+	if err != nil {
+		return "", err
+	}
+	return Immediate, nil
 }

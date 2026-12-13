@@ -33,6 +33,9 @@ func (s *Store) restore(now time.Time) error {
 					}
 					continue
 				}
+				if !r.StartsAt.IsZero() && held(r.State) {
+					s.vmHeld.Store(r.Key, r.Occurrence)
+				}
 				if r.State != Pending {
 					continue
 				}
