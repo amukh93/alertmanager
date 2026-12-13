@@ -6,6 +6,7 @@ package qualification
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
@@ -698,6 +699,12 @@ func (s *Store) Release(cmd Release, now time.Time) error {
 
 // Active returns pending and not-yet-accepted projections in the caller's scope.
 func (s *Store) Active(scope string) ([]Row, error) {
+	return s.CaptureActive(context.Background(), scope, nil)
+}
+
+// CaptureActive takes a synchronous provider snapshot at the same cut as
+// the scoped waits. The callback must not reenter the store or perform I/O.
+func (s *Store) CaptureActive(ctx context.Context, scope string, capture func()) ([]Row, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -707,7 +714,13 @@ func (s *Store) Active(scope string) ([]Row, error) {
 		prefix, _ := json.Marshal(scope)
 		prefix = append(append([]byte(`{"Scope":`), prefix...), ',')
 		c := tx.Bucket(activeIndex).Cursor()
-		for k, _ := c.Seek(prefix); bytes.HasPrefix(k, prefix); k, _ = c.Next() {
+		for k, v := c.Seek(prefix); bytes.HasPrefix(k, prefix); k, v = c.Next() {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if State(v) == Discarded || State(v) == Accepted {
+				continue
+			}
 			var key Key
 			if err := json.Unmarshal(k, &key); err != nil {
 				diagnostic = err
@@ -728,6 +741,12 @@ func (s *Store) Active(scope string) ([]Row, error) {
 		}
 		return nil
 	})
+	if err == nil && diagnostic == nil && capture != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		capture()
+	}
 	return result, errors.Join(diagnostic, err)
 }
 
