@@ -36,7 +36,9 @@ Keep this credential outside browsers and logs.
   disables future enrollment. A stale edit returns 412. The native process syncs
   the replacement file and directory before activation. On a 503, recheck
   readiness, current term and desired state before retrying the same content. Restart changes
-  the ETag and requires a publisher reconciliation.
+  the ETag and requires a publisher reconciliation. Concurrent changes to
+  the admission snapshot trigger one automatic restaging attempt. A second
+  conflict returns 503 with `Retry-After` and leaves the prior policy intact.
 
 A rule has a UUID, name, structured matchers, actions, duration in whole
 seconds from 1 through 7200 and a Critical confirmation flag. At most 500

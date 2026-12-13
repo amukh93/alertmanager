@@ -116,12 +116,14 @@ func (p *nativePersistence) load() error {
 	}
 	p.active = &disk.Set
 	p.durable = disk.Set.Revision
+	p.misses = disk.Misses
 	for key, m := range disk.Misses {
 		// Allow rolling timeouts through a full five-day retention horizon.
 		if !m.EndsAt.Add(120 * time.Hour).After(p.now()) {
+			delete(p.misses, key)
 			continue
 		}
-		e := persistenceEvent{cutover: true, Operation: "commit", Generation: m.Generation, StartsAt: m.StartsAt, Fingerprint: m.Fingerprint, Source: "direct"}
+		e := persistenceEvent{Operation: "commit", Generation: m.Generation, StartsAt: m.StartsAt, Fingerprint: m.Fingerprint, Source: "direct"}
 		e.Alert.EndsAt = m.EndsAt
 		if key != m.Fingerprint {
 			e.Source = "managed"
@@ -143,19 +145,18 @@ func (p *nativePersistence) publish(c *config.Coordinator, etag string, set *con
 		if p.compatible != nil && !p.compatible() {
 			return errUnverified
 		}
-		// Stage the common case outside the admission gate. Retry one
-		// contested snapshot with writer priority to ensure forward progress.
-		err := p.stagePublication(etag, set, save, false)
-		if errors.Is(err, errSnapshotChanged) {
-			p.cutoverGate.Lock()
-			defer p.cutoverGate.Unlock()
-			return p.stagePublication(etag, set, save, true)
+		// Restage once on conflicting admissions. Sustained churn returns a
+		// retryable conflict rather than freezing intake through file sync.
+		for range 2 {
+			if err := p.stagePublication(etag, set, save); !errors.Is(err, errSnapshotChanged) {
+				return err
+			}
 		}
-		return err
+		return errSnapshotChanged
 	})
 }
 
-func (p *nativePersistence) stagePublication(etag string, set *config.PersistenceSet, save func([]byte, func(func() error) error) error, exclusive bool) error {
+func (p *nativePersistence) stagePublication(etag string, set *config.PersistenceSet, save func([]byte, func(func() error) error) error) error {
 	p.mu.RLock()
 	if etag != p.etag() || set.Revision < p.active.Revision || set.Revision == p.active.Revision && set.Digest != p.active.Digest {
 		p.mu.RUnlock()
@@ -177,7 +178,8 @@ func (p *nativePersistence) stagePublication(etag string, set *config.Persistenc
 	}
 	disk.Proofs = map[int64]*persistenceProof{}
 	proofs := map[persistenceBinding]*config.PersistenceSet{}
-	retain := func(e persistenceEvent) {
+	verify := map[string]bool{}
+	retain := func(key string, e persistenceEvent) {
 		if e.Resolved || !e.Persistence.Unknown || e.Incarnation == "" || proofs[e.binding()] != nil {
 			return
 		}
@@ -192,26 +194,28 @@ func (p *nativePersistence) stagePublication(etag string, set *config.Persistenc
 		}
 		group.Bindings = append(group.Bindings, e.binding())
 		proofs[e.binding()] = proof
+		verify[key] = true
 	}
-	for _, e := range p.preparing {
-		retain(e)
+	for key, e := range p.preparing {
+		retain(key, e)
 	}
 	for k, e := range p.records {
-		retain(e)
-		if !e.Resolved && e.ReceiptID == "" && e.Alert.EndsAt.Add(120*time.Hour).After(p.now()) {
+		retain(k, e)
+		if !e.Resolved && e.ReceiptID == "" && e.Alert.EndsAt.Add(120*time.Hour).After(now) {
 			disk.Misses[k] = persistenceMiss{e.Fingerprint, e.StartsAt, e.Alert.EndsAt, e.Generation}
 		}
 	}
 	p.mu.RUnlock()
+	if len(proofs) > 65536 {
+		return errUnverified
+	}
 	data, err := json.Marshal(disk)
 	if err != nil || len(data) > 32<<20 {
 		return errUnverified
 	}
 	return save(data, func(persist func() error) error {
-		if !exclusive {
-			p.cutoverGate.Lock()
-			defer p.cutoverGate.Unlock()
-		}
+		p.cutoverGate.Lock()
+		defer p.cutoverGate.Unlock()
 		p.mu.RLock()
 		valid := p.term == term && p.version == version
 		p.mu.RUnlock()
@@ -238,23 +242,14 @@ func (p *nativePersistence) stagePublication(etag string, set *config.Persistenc
 			}
 		}
 		p.snapshot = disk.Snapshot
-		for key := range disk.Misses {
-			e, ok := p.records[key]
-			if !ok || e.ReceiptID != "" {
-				continue
-			}
-			e.cutover = true
-			p.records[key] = e
-		}
+		p.misses = disk.Misses
+		p.verify = verify
 		p.active = set
 		p.verified = term == p.term
 		p.broken = false
 		p.durable = set.Revision
 		if !p.verified {
 			return errUnverified
-		}
-		for key, e := range p.records {
-			p.queueVerification(key, e)
 		}
 		return nil
 	})
@@ -312,7 +307,7 @@ func (p *nativePersistence) verifyBindings(ctx context.Context) {
 	for key := range p.verify {
 		delete(p.verify, key)
 		e := p.records[key]
-		if !p.inflight[key] && p.evidence(e) != nil {
+		if e.Operation == "commit" && !p.inflight[key] && p.evidence(e) != nil {
 			verify = append(verify, e)
 		}
 		if len(verify) == 32 {
@@ -488,6 +483,11 @@ func (api *API) persistenceRoutes(next http.Handler, c *config.Coordinator, key 
 		err = p.publish(c, r.Header.Get("If-Match"), &input.PersistenceSet)
 		if errors.Is(err, errStale) {
 			fail(412, "stale publication")
+			return
+		}
+		if errors.Is(err, errSnapshotChanged) {
+			w.Header().Set("Retry-After", "1")
+			fail(503, "admissions changed during publication, retry")
 			return
 		}
 		if err != nil {

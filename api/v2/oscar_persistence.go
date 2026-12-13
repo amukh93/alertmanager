@@ -42,7 +42,6 @@ type persistenceDecision struct {
 }
 
 type persistenceEvent struct {
-	cutover           bool
 	original          *persistenceEvent
 	ManagedGeneration int64               `json:"managed_generation,omitempty"`
 	Operation         string              `json:"operation"`
@@ -67,6 +66,8 @@ type nativePersistence struct {
 	history       []persistenceEpoch
 	proofs        map[persistenceBinding]*config.PersistenceSet
 	preparing     map[string]persistenceEvent
+	newKeys       map[string]bool
+	misses        map[string]persistenceMiss
 	version       uint64
 	since         time.Time
 	nextSweep     time.Time
@@ -105,7 +106,7 @@ func newPersistence(dir string) *nativePersistence {
 	return &nativePersistence{
 		active: empty, runtime: uuid.NewString(), dir: dir, now: time.Now,
 		replaying: map[string]bool{}, records: map[string]persistenceEvent{}, inflight: map[string]bool{},
-		preparing: map[string]persistenceEvent{}, verify: map[string]bool{}, expired: map[string]*alert.Alert{}, expiry: make(chan *alert.Alert, 65536), wake: make(chan struct{}, 1),
+		newKeys: map[string]bool{}, preparing: map[string]persistenceEvent{}, verify: map[string]bool{}, expired: map[string]*alert.Alert{}, expiry: make(chan *alert.Alert, 65536), wake: make(chan struct{}, 1),
 	}
 }
 
@@ -172,8 +173,9 @@ func (p *nativePersistence) prepareTransition(a *alert.Alert, expected string) (
 	p.mu.Lock()
 	now := p.now().UTC()
 	old, exists := p.records[identity(a)]
+	_, cutover := p.misses[identity(a)]
 	if exists && !old.Resolved && old.StartsAt.Equal(a.StartsAt) && old.Fingerprint == a.Fingerprint().String() &&
-		!a.ResolvedAt(now) && a.ManagedOperationKind != "clear" && (!old.cutover || old.Alert.EndsAt.Add(120*time.Hour).After(now)) {
+		!a.ResolvedAt(now) && a.ManagedOperationKind != "clear" && (!cutover || old.Alert.EndsAt.Add(120*time.Hour).After(now)) {
 		e, err := p.prepareLocked(a, expected, now)
 		p.mu.Unlock()
 		return e, false, err
@@ -198,14 +200,14 @@ func (p *nativePersistence) prepareLocked(a *alert.Alert, expected string, now t
 	if !p.nextSweep.After(now) {
 		p.nextSweep = now.Add(time.Hour)
 		for k, m := range p.records {
-			if m.cutover && !p.inflight[k] && !m.Alert.EndsAt.Add(120*time.Hour).After(now) {
+			if _, ok := p.misses[k]; ok && m.ReceiptID == "" && !p.inflight[k] && !m.Alert.EndsAt.Add(120*time.Hour).After(now) {
 				delete(p.records, k)
-				p.version++
+				delete(p.misses, k)
 			}
 		}
 	}
 	old, exists := p.records[key]
-	if !exists && len(p.records)+len(p.preparing) >= 65536 {
+	if !exists && len(p.records)+len(p.newKeys) >= 65536 {
 		return persistenceEvent{}, errors.New("persistence capacity exhausted")
 	}
 	managed := a.ManagedMember.Episode != ""
@@ -292,10 +294,13 @@ func (p *nativePersistence) prepareLocked(a *alert.Alert, expected string, now t
 		e.Persistence.evaluate(a.Labels)
 	}
 	if !exists {
+		p.newKeys[key] = true
+	}
+	// A later direct refire can replace a resolved record under the same
+	// key. Preserve its pending proof without charging another capacity slot.
+	if e.Persistence.Unknown && e.Incarnation != old.Incarnation {
 		p.preparing[key] = e
-		if e.Persistence.Unknown {
-			p.version++
-		}
+		p.version++
 	}
 	p.inflight[key] = true
 	return e, nil
@@ -378,6 +383,7 @@ func (p *nativePersistence) beginTransition(ctx context.Context, a *alert.Alert,
 		p.mu.Lock()
 		delete(p.inflight, key)
 		delete(p.preparing, key)
+		delete(p.newKeys, key)
 		p.queueVerification(key, p.records[key])
 		expired := p.expired[key]
 		delete(p.expired, key)
@@ -413,16 +419,20 @@ func (p *nativePersistence) beginTransition(ctx context.Context, a *alert.Alert,
 		}
 	}
 	var receipt provider.PersistenceReceipt
-	if e.cutover && e.Resolved {
-		receipt.Accept = func(stored *alert.Alert) error {
-			if !stored.ResolvedAt(p.now()) && stored.ManagedOperationKind != "clear" {
-				return errStale
+	if e.Resolved && held {
+		p.mu.RLock()
+		_, retiring := p.misses[key]
+		p.mu.RUnlock()
+		if retiring {
+			receipt.Accept = func(stored *alert.Alert) error {
+				if !stored.ResolvedAt(p.now()) && stored.ManagedOperationKind != "clear" {
+					return errStale
+				}
+				if err := p.retireMiss(key); err != nil {
+					return err
+				}
+				return nil
 			}
-			if err := p.retireMiss(key); err != nil {
-				return err
-			}
-			e.cutover = false
-			return nil
 		}
 	}
 	if e.ReceiptID != "" {
@@ -468,13 +478,14 @@ func (p *nativePersistence) beginTransition(ctx context.Context, a *alert.Alert,
 				e.Operation = "unconfirmed"
 				p.debt.Store(true)
 			}
-			if !held && e.ReceiptID == "" {
-				e.cutover = p.records[key].cutover
-			}
 			if held {
+				if e.Resolved {
+					delete(p.misses, key)
+				}
 				p.version++
 			}
 			delete(p.preparing, key)
+			delete(p.newKeys, key)
 			p.records[key] = e
 			p.highWater = max(p.highWater, len(p.records))
 			p.mu.Unlock()

@@ -137,7 +137,7 @@ func TestPersistenceBatchCutoverAC1(t *testing.T) {
 				err := p.stagePublication(old, target, func(_ []byte, activate func(func() error) error) error {
 					close(staged)
 					return activate(func() error { return errors.New("stale snapshot was persisted") })
-				}, false)
+				})
 				if errors.Is(err, errSnapshotChanged) {
 					err = p.publish(c, old, target)
 				}
@@ -168,6 +168,98 @@ func TestPersistenceBatchCutoverAC1(t *testing.T) {
 	require.Equal(t, []string{"begin " + identity(a), "accept " + identity(a), "complete " + identity(a), "begin " + identity(b), "accept " + identity(b), "complete " + identity(b)}, order)
 	require.Empty(t, p.records[identity(a)].ReceiptID)
 	require.NotEmpty(t, p.records[identity(b)].ReceiptID)
+	recovered := newPersistence(p.dir)
+	require.NoError(t, recovered.load())
+	require.Contains(t, recovered.records, identity(a))
+}
+
+func TestPersistencePreparingRefireSurvivesCutoverAC4(t *testing.T) {
+	t.Parallel()
+	api, a, now, _ := persistenceFixture(t)
+	p := api.persistence
+	p.verified = false
+	c := persistenceCoordinator(t)
+	admit := func() {
+		r, err := p.begin(t.Context(), a)
+		require.NoError(t, err)
+		require.NoError(t, r.Accept(a))
+		require.NoError(t, r.Complete(a))
+	}
+	admit()
+	a.EndsAt = *now
+	admit()
+	previous := p.records[identity(a)]
+	*now = now.Add(time.Minute)
+	a.StartsAt = *now
+	a.EndsAt = now.Add(time.Hour)
+	refire, err := p.begin(t.Context(), a)
+	require.NoError(t, err)
+	*now = now.Add(time.Minute)
+	require.NoError(t, p.publish(c, p.etag(), p.active))
+	next := &config.PersistenceSet{Revision: 2, Rules: []config.PersistenceRule{}}
+	require.NoError(t, next.Compile())
+	require.NoError(t, p.publish(c, p.etag(), next))
+	require.NoError(t, refire.Accept(a))
+	require.NoError(t, refire.Complete(a))
+	pending := p.records[identity(a)]
+	require.NotEqual(t, previous.Incarnation, pending.Incarnation)
+	require.True(t, pending.Persistence.Unknown)
+	replacement := newPersistence(p.dir)
+	require.NoError(t, replacement.load())
+	replacement.term = 2
+	replacement.now = p.now
+	replacement.send = p.send
+	pending.Term = 2
+	require.NoError(t, (&API{persistence: replacement}).restorePersistence(t.Context(), pending))
+	require.NoError(t, replacement.publish(c, replacement.etag(), next))
+	replacement.verifyBindings(t.Context())
+	restored := replacement.records[identity(a)]
+	require.False(t, restored.Persistence.Unknown)
+	require.Equal(t, int64(1), restored.Persistence.Revision)
+	require.Equal(t, a.StartsAt, restored.Persistence.AdmittedAt)
+	require.Len(t, restored.Persistence.Pending, 2)
+}
+
+func TestPersistencePublicationRestagesOutsideGateAC1(t *testing.T) {
+	t.Parallel()
+	api, a, _, _ := persistenceFixture(t)
+	p := api.persistence
+	target := p.active
+	p.active = &config.PersistenceSet{Rules: []config.PersistenceRule{}}
+	require.NoError(t, p.active.Compile())
+	r, err := p.begin(t.Context(), a)
+	require.NoError(t, err)
+	c := persistenceCoordinator(t)
+	clock := p.now
+	observations := make(chan bool, 16)
+	p.now = func() time.Time {
+		gated := !p.cutoverGate.TryRLock()
+		if !gated {
+			p.cutoverGate.RUnlock()
+		}
+		observations <- gated
+		return clock()
+	}
+	done := make(chan error, 1)
+	go func() { done <- p.publish(c, p.etag(), target) }()
+	// Stage one while A is preparing and wait for activation to request its lock.
+	require.Eventually(t, func() bool {
+		if !p.cutoverGate.TryRLock() {
+			return true
+		}
+		p.cutoverGate.RUnlock()
+		return false
+	}, 5*time.Second, time.Millisecond)
+	require.NoError(t, r.Complete(a))
+	require.NoError(t, <-done)
+	close(observations)
+	var seen []bool
+	for gated := range observations {
+		seen = append(seen, gated)
+	}
+	require.GreaterOrEqual(t, len(seen), 2)
+	require.False(t, seen[0])
+	require.False(t, seen[1], "the retry staged under the exclusive gate")
 	recovered := newPersistence(p.dir)
 	require.NoError(t, recovered.load())
 	require.Contains(t, recovered.records, identity(a))

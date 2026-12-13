@@ -155,7 +155,7 @@ func (api *API) persistenceExpired(a *alert.Alert) {
 		!current.Resolved && (current.ReceiptID != "" || current.Generation != e.Generation) {
 		return
 	}
-	if current.cutover {
+	if _, ok := p.misses[key]; ok && current.ReceiptID == "" {
 		p.inflight[key] = true
 		p.mu.Unlock()
 		err := p.retireMiss(key)
@@ -168,7 +168,10 @@ func (api *API) persistenceExpired(a *alert.Alert) {
 		}
 	}
 	delete(p.records, key)
-	p.version++
+	if current.ReceiptID == "" {
+		delete(p.misses, key)
+		p.version++
+	}
 	delete(p.verify, key)
 }
 
@@ -333,12 +336,14 @@ func (api *API) restorePersistence(ctx context.Context, e persistenceEvent) erro
 		p.mu.Unlock()
 		return errUnverified
 	}
-	if old.Fingerprint == "" && len(p.records)+len(p.preparing) >= 65536 {
+	if old.Fingerprint == "" && len(p.records)+len(p.newKeys) >= 65536 {
 		p.mu.Unlock()
 		return errUnverified
 	}
 	p.records[key] = e
-	p.version++
+	if old.ReceiptID == "" && old.Fingerprint != "" || e.Persistence.Unknown && e.Incarnation != old.Incarnation {
+		p.version++
+	}
 	p.queueVerification(key, e)
 	p.mu.Unlock()
 	if e.Source == "direct" && p.current != nil {
