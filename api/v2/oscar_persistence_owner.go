@@ -168,6 +168,7 @@ func (api *API) persistenceExpired(a *alert.Alert) {
 		}
 	}
 	delete(p.records, key)
+	p.version++
 	delete(p.verify, key)
 }
 
@@ -332,11 +333,12 @@ func (api *API) restorePersistence(ctx context.Context, e persistenceEvent) erro
 		p.mu.Unlock()
 		return errUnverified
 	}
-	if old.Fingerprint == "" && len(p.records) >= 65536 {
+	if old.Fingerprint == "" && len(p.records)+len(p.preparing) >= 65536 {
 		p.mu.Unlock()
 		return errUnverified
 	}
 	p.records[key] = e
+	p.version++
 	p.queueVerification(key, e)
 	p.mu.Unlock()
 	if e.Source == "direct" && p.current != nil {

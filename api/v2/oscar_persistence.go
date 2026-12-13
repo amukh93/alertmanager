@@ -65,6 +65,9 @@ type nativePersistence struct {
 	snapshot      string
 	cutoverGate   sync.RWMutex
 	history       []persistenceEpoch
+	proofs        map[persistenceBinding]*config.PersistenceSet
+	preparing     map[string]persistenceEvent
+	version       uint64
 	since         time.Time
 	nextSweep     time.Time
 	expired       map[string]*alert.Alert
@@ -102,7 +105,7 @@ func newPersistence(dir string) *nativePersistence {
 	return &nativePersistence{
 		active: empty, runtime: uuid.NewString(), dir: dir, now: time.Now,
 		replaying: map[string]bool{}, records: map[string]persistenceEvent{}, inflight: map[string]bool{},
-		verify: map[string]bool{}, expired: map[string]*alert.Alert{}, expiry: make(chan *alert.Alert, 65536), wake: make(chan struct{}, 1),
+		preparing: map[string]persistenceEvent{}, verify: map[string]bool{}, expired: map[string]*alert.Alert{}, expiry: make(chan *alert.Alert, 65536), wake: make(chan struct{}, 1),
 	}
 }
 
@@ -197,11 +200,12 @@ func (p *nativePersistence) prepareLocked(a *alert.Alert, expected string, now t
 		for k, m := range p.records {
 			if m.cutover && !p.inflight[k] && !m.Alert.EndsAt.Add(120*time.Hour).After(now) {
 				delete(p.records, k)
+				p.version++
 			}
 		}
 	}
 	old, exists := p.records[key]
-	if !exists && len(p.records)+len(p.inflight) >= 65536 {
+	if !exists && len(p.records)+len(p.preparing) >= 65536 {
 		return persistenceEvent{}, errors.New("persistence capacity exhausted")
 	}
 	managed := a.ManagedMember.Episode != ""
@@ -287,6 +291,12 @@ func (p *nativePersistence) prepareLocked(a *alert.Alert, expected string, now t
 		e.ReceiptID = uuid.NewString()
 		e.Persistence.evaluate(a.Labels)
 	}
+	if !exists {
+		p.preparing[key] = e
+		if e.Persistence.Unknown {
+			p.version++
+		}
+	}
 	p.inflight[key] = true
 	return e, nil
 }
@@ -367,6 +377,7 @@ func (p *nativePersistence) beginTransition(ctx context.Context, a *alert.Alert,
 	release := func() {
 		p.mu.Lock()
 		delete(p.inflight, key)
+		delete(p.preparing, key)
 		p.queueVerification(key, p.records[key])
 		expired := p.expired[key]
 		delete(p.expired, key)
@@ -460,6 +471,10 @@ func (p *nativePersistence) beginTransition(ctx context.Context, a *alert.Alert,
 			if !held && e.ReceiptID == "" {
 				e.cutover = p.records[key].cutover
 			}
+			if held {
+				p.version++
+			}
+			delete(p.preparing, key)
 			p.records[key] = e
 			p.highWater = max(p.highWater, len(p.records))
 			p.mu.Unlock()

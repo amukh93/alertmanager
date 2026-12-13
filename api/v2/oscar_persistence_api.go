@@ -37,7 +37,29 @@ type persistenceEpoch struct {
 
 const maxEpochs = 4
 
+type persistenceBinding struct {
+	Incarnation string
+	AdmittedAt  time.Time
+	Revision    int64
+	Digest      string
+}
+
+func (e persistenceEvent) binding() persistenceBinding {
+	d := e.Persistence
+	return persistenceBinding{e.Incarnation, d.AdmittedAt.UTC(), d.Revision, d.Digest}
+}
+
+// Retain one copy per policy while any unverified incarnation still needs
+// it. The next publication removes settled proofs. The overlay byte cap
+// applies to proofs too. An oversized change cannot evict live evidence.
+type persistenceProof struct {
+	Set      config.PersistenceSet
+	Digest   string
+	Bindings []persistenceBinding
+}
+
 type persistenceOverlay struct {
+	Proofs   map[int64]*persistenceProof
 	History  []persistenceEpoch
 	Snapshot string
 	Set      config.PersistenceSet
@@ -69,6 +91,20 @@ func (p *nativePersistence) load() error {
 			return errUnverified
 		}
 	}
+	proofs := map[persistenceBinding]*config.PersistenceSet{}
+	for rev, proof := range disk.Proofs {
+		if proof == nil || proof.Set.Revision != rev || rev > disk.Set.Revision || proof.Set.Compile() != nil || proof.Set.Digest != proof.Digest ||
+			rev == disk.Set.Revision && proof.Set.Digest != disk.Set.Digest {
+			return errUnverified
+		}
+		for _, id := range proof.Bindings {
+			if !managedUUID.MatchString(id.Incarnation) || id.AdmittedAt.IsZero() || proofs[id] != nil || len(proofs) >= 65536 {
+				return errUnverified
+			}
+			proofs[id] = &proof.Set
+		}
+	}
+	p.proofs = proofs
 	p.history = disk.History
 	p.snapshot = disk.Snapshot
 	retired, err := os.ReadFile(p.retirementPath())
@@ -100,105 +136,163 @@ func (p *nativePersistence) etag() string {
 	return fmt.Sprintf(`"%s-%d"`, p.runtime, p.active.Revision)
 }
 
-func (p *nativePersistence) publish(c *config.Coordinator, etag string, set *config.PersistenceSet) error {
+var errSnapshotChanged = errors.New("persistence membership changed during staging")
 
-	err := c.PublishPersistence(p.dir, func(save func([]byte, func(func() error) error) error) error {
+func (p *nativePersistence) publish(c *config.Coordinator, etag string, set *config.PersistenceSet) error {
+	return c.PublishPersistence(p.dir, func(save func([]byte, func(func() error) error) error) error {
 		if p.compatible != nil && !p.compatible() {
 			return errUnverified
 		}
-		// Writers take precedence over new first bindings. Existing owner
-		// handoffs and callback readiness never hold this gate.
-		p.cutoverGate.Lock()
-		defer p.cutoverGate.Unlock()
-		p.mu.RLock()
-		if etag != p.etag() || set.Revision < p.active.Revision || set.Revision == p.active.Revision && set.Digest != p.active.Digest {
-			p.mu.RUnlock()
-			return errStale
+		// Stage the common case outside the admission gate. Retry one
+		// contested snapshot with writer priority to ensure forward progress.
+		err := p.stagePublication(etag, set, save, false)
+		if errors.Is(err, errSnapshotChanged) {
+			p.cutoverGate.Lock()
+			defer p.cutoverGate.Unlock()
+			return p.stagePublication(etag, set, save, true)
 		}
-		if p.term == 0 {
-			p.mu.RUnlock()
-			return errUnverified
-		}
-		term := p.term
-		disk := persistenceOverlay{Snapshot: uuid.NewString(), Set: *set, Misses: map[string]persistenceMiss{}}
-		disk.History = p.history
-		now := p.now().UTC()
-		if p.verified && p.active.Revision < set.Revision && !p.since.IsZero() && p.since.Before(now) {
-			disk.History = append(append([]persistenceEpoch{}, p.history...), persistenceEpoch{p.since, now, *p.active, p.active.Digest})
-			if len(disk.History) > maxEpochs {
-				disk.History = disk.History[1:]
-			}
-		}
-		for k, e := range p.records {
-			if !e.Resolved && e.ReceiptID == "" && e.Alert.EndsAt.Add(120*time.Hour).After(p.now()) {
-				disk.Misses[k] = persistenceMiss{e.Fingerprint, e.StartsAt, e.Alert.EndsAt, e.Generation}
-			}
-		}
-		p.mu.RUnlock()
-		data, err := json.Marshal(disk)
-		if err != nil || len(data) > 32<<20 {
-			return errUnverified
-		}
-		err = save(data, func(persist func() error) error {
-			// File sync does not block status, eligibility or completion.
-			if err := persist(); err != nil {
-				p.mu.Lock()
-				p.broken = true
-				p.verified = false
-				p.mu.Unlock()
-				return err
-			}
-			_ = os.Remove(p.retirementPath())
-			p.mu.Lock()
-			defer p.mu.Unlock()
-			p.history = disk.History
-			if !p.verified || p.active.Revision != set.Revision {
-				p.since = p.now().UTC()
-				if n := len(p.history); n > 0 && p.since.Before(p.history[n-1].Until) {
-					p.since = p.history[n-1].Until
-				}
-			}
-			p.snapshot = disk.Snapshot
-			for key := range disk.Misses {
-				e, ok := p.records[key]
-				if !ok || e.ReceiptID != "" {
-					continue
-				}
-				e.cutover = true
-				p.records[key] = e
-			}
-			p.active = set
-			p.verified = term == p.term
-			p.broken = false
-			p.durable = set.Revision
-			if !p.verified {
-				return errUnverified
-			}
-			for key, e := range p.records {
-				p.queueVerification(key, e)
-			}
-			return nil
-		})
 		return err
 	})
-	return err
 }
 
-// Called under p.mu. A different snapshot needs positive evidence at
-// the original admission instant. A later policy cannot fill an unknown gap.
+func (p *nativePersistence) stagePublication(etag string, set *config.PersistenceSet, save func([]byte, func(func() error) error) error, exclusive bool) error {
+	p.mu.RLock()
+	if etag != p.etag() || set.Revision < p.active.Revision || set.Revision == p.active.Revision && set.Digest != p.active.Digest {
+		p.mu.RUnlock()
+		return errStale
+	}
+	if p.term == 0 {
+		p.mu.RUnlock()
+		return errUnverified
+	}
+	term, version := p.term, p.version
+	disk := persistenceOverlay{Snapshot: uuid.NewString(), Set: *set, Misses: map[string]persistenceMiss{}}
+	disk.History = p.history
+	now := p.now().UTC()
+	if p.verified && p.active.Revision < set.Revision && !p.since.IsZero() && p.since.Before(now) {
+		disk.History = append(append([]persistenceEpoch{}, p.history...), persistenceEpoch{p.since, now, *p.active, p.active.Digest})
+		if len(disk.History) > maxEpochs {
+			disk.History = disk.History[1:]
+		}
+	}
+	disk.Proofs = map[int64]*persistenceProof{}
+	proofs := map[persistenceBinding]*config.PersistenceSet{}
+	retain := func(e persistenceEvent) {
+		if e.Resolved || !e.Persistence.Unknown || e.Incarnation == "" || proofs[e.binding()] != nil {
+			return
+		}
+		proof := p.bindingProof(e, set)
+		if proof == nil {
+			return
+		}
+		group := disk.Proofs[proof.Revision]
+		if group == nil {
+			group = &persistenceProof{Set: *proof, Digest: proof.Digest}
+			disk.Proofs[proof.Revision] = group
+		}
+		group.Bindings = append(group.Bindings, e.binding())
+		proofs[e.binding()] = proof
+	}
+	for _, e := range p.preparing {
+		retain(e)
+	}
+	for k, e := range p.records {
+		retain(e)
+		if !e.Resolved && e.ReceiptID == "" && e.Alert.EndsAt.Add(120*time.Hour).After(p.now()) {
+			disk.Misses[k] = persistenceMiss{e.Fingerprint, e.StartsAt, e.Alert.EndsAt, e.Generation}
+		}
+	}
+	p.mu.RUnlock()
+	data, err := json.Marshal(disk)
+	if err != nil || len(data) > 32<<20 {
+		return errUnverified
+	}
+	return save(data, func(persist func() error) error {
+		if !exclusive {
+			p.cutoverGate.Lock()
+			defer p.cutoverGate.Unlock()
+		}
+		p.mu.RLock()
+		valid := p.term == term && p.version == version
+		p.mu.RUnlock()
+		if !valid {
+			return errSnapshotChanged
+		}
+		// File sync does not block status, eligibility or completion.
+		if err := persist(); err != nil {
+			p.mu.Lock()
+			p.broken = true
+			p.verified = false
+			p.mu.Unlock()
+			return err
+		}
+		_ = os.Remove(p.retirementPath())
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.history = disk.History
+		p.proofs = proofs
+		if !p.verified || p.active.Revision != set.Revision {
+			p.since = p.now().UTC()
+			if n := len(p.history); n > 0 && p.since.Before(p.history[n-1].Until) {
+				p.since = p.history[n-1].Until
+			}
+		}
+		p.snapshot = disk.Snapshot
+		for key := range disk.Misses {
+			e, ok := p.records[key]
+			if !ok || e.ReceiptID != "" {
+				continue
+			}
+			e.cutover = true
+			p.records[key] = e
+		}
+		p.active = set
+		p.verified = term == p.term
+		p.broken = false
+		p.durable = set.Revision
+		if !p.verified {
+			return errUnverified
+		}
+		for key, e := range p.records {
+			p.queueVerification(key, e)
+		}
+		return nil
+	})
+}
+
+// Exact authenticated bindings outrank wall time, including when a restart
+// has moved the clock backwards into an older activation interval.
 func (p *nativePersistence) evidence(e persistenceEvent) *config.PersistenceSet {
+	if !p.verified || !e.Persistence.Unknown || e.Resolved {
+		return nil
+	}
+	return p.bindingProof(e, p.active)
+}
+
+// Called under p.mu. Publishing can also confirm the exact incoming set.
+func (p *nativePersistence) bindingProof(e persistenceEvent, incoming *config.PersistenceSet) *config.PersistenceSet {
+	if proof := p.proofs[e.binding()]; proof != nil {
+		return proof
+	}
 	d := e.Persistence
-	if !p.verified || !d.Unknown || e.Resolved {
+	if d.Revision == incoming.Revision && d.Digest == incoming.Digest {
+		return incoming
+	}
+	if p.verified && d.Revision == p.active.Revision && d.Digest == p.active.Digest {
+		return p.active
+	}
+	if len(p.history) == 0 || p.now().Before(p.history[len(p.history)-1].Until) {
 		return nil
 	}
 	for i := range p.history {
 		h := &p.history[i]
 		if !d.AdmittedAt.Before(h.Since) && d.AdmittedAt.Before(h.Until) {
+			// A conflicting policy or a later revision makes ordering ambiguous.
+			if d.Revision > h.Set.Revision || d.Digest != "" && d.Digest != h.Digest {
+				return nil
+			}
 			return &h.Set
 		}
-	}
-	if d.Revision == p.active.Revision && d.Digest == p.active.Digest {
-		return p.active
 	}
 	return nil
 }

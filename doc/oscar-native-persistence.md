@@ -27,14 +27,15 @@ Only the Correlator publisher calls the following routes under
 Keep this credential outside browsers and logs.
 
 - GET `/status` returns runtime ID, ETag, active digest and revision,
-  persisted revision, readiness, verified state, configured rules and limits.
+  persisted revision, owner term, readiness, verified state, configured rules,
+  limits and the count and oldest admission time of unknown bindings.
 - POST `/validate` accepts a revision and complete rules array. The optional
   `preview_id` names a rule in that set. An example carries the fingerprint and
   exact start time. Preview has no publication effects.
 - PUT `/rules` requires the current `If-Match` value. An empty rules array
-  disables future enrollment. A stale edit returns 412. A 503 after
-  activation can indicate unconfirmed durability. Revisit status and desired
-  state, then retry the same content to repair durable state. Restart changes
+  disables future enrollment. A stale edit returns 412. The native process syncs
+  the replacement file and directory before activation. On a 503, recheck
+  readiness, current term and desired state before retrying the same content. Restart changes
   the ETag and requires a publisher reconciliation.
 
 A rule has a UUID, name, structured matchers, actions, duration in whole
@@ -61,6 +62,23 @@ Preserve these files across restarts. A lost journal with a pending owner
 reservation requires reconciliation. Check process logs independently of
 held receivers. The native limits are 65,536 tracked episodes and 128 KiB per
 handoff. Keep storage private and provision room for an outage.
+
+Keep the whole storage directory, including snapshot retirement logs and
+`renewal-<fingerprint>-<receipt UUID>` files. A renewal extends the end of an
+existing direct alert that acquired a History receipt while startup policy
+was unknown and was later verified as unmatched. It can only extend the
+same owner receipt, incarnation and generation. It cannot create an alert
+or undo a clear. A changed projection or clear still goes to the owner.
+
+Publication retains the exact confirmed rule set for each unresolved
+admission across subsequent revisions. The next publication compacts
+settled bindings. Four closed local activation intervals supplement this
+evidence for historical recovery. Conflicting clocks cannot override an
+exact confirmed binding. When evidence is unavailable the binding stays
+unknown. A 32 MiB overlay limit prevents an edit from evicting live proof.
+Review storage and reconcile outstanding admissions before retrying.
+A resolved ordinary alert can reopen with the same start time. A previously
+enrolled direct occurrence needs a distinct start to disambiguate its receipt.
 
 The scoped page accepts a comma-separated `delivery_controls` intersection
 of silenced, inhibited, persistence and unknown. The response map
