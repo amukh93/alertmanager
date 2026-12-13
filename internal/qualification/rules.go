@@ -4,6 +4,7 @@
 package qualification
 
 import (
+	"regexp/syntax"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -41,6 +42,9 @@ func (r *Rules) Publish(number int64, settings TypeSettings, input []config.Pers
 				return ErrInvalid
 			}
 		}
+	}
+	if err := validateExpressions(rev.set.Rules); err != nil {
+		return err
 	}
 	if err := rev.set.CompileWhole(); err != nil {
 		return err
@@ -81,4 +85,54 @@ func (r *Rules) Select(source Source, labels model.LabelSet) Policy {
 		}
 	}
 	return p
+}
+
+// Count expanded syntax nodes and literal/class runes before regexp.Compile.
+// Repetition costs its maximum expansion (or the minimum plus one loop).
+// Stop before multiplying to keep deeply nested inputs within the budget.
+func chargeExpression(re *syntax.Regexp, copies int, remaining *int) bool {
+	if re.Op == syntax.OpRepeat {
+		n := re.Max
+		if n < 0 {
+			n = re.Min + 1
+		}
+		n = max(1, n)
+		if copies > *remaining/n {
+			return false
+		}
+		copies *= n
+	}
+	weight := 1 + len(re.Rune)
+	if copies > *remaining/weight {
+		return false
+	}
+	*remaining -= copies * weight
+	for _, child := range re.Sub {
+		if !chargeExpression(child, copies, remaining) {
+			return false
+		}
+	}
+	return true
+}
+
+func validateExpressions(rules []config.PersistenceRule) error {
+	remaining := 64 << 10
+	for _, rule := range rules {
+		for _, matcher := range rule.Matchers {
+			if matcher.Operator != "=~" && matcher.Operator != "!~" {
+				continue
+			}
+			if len(matcher.Value) > 1024 {
+				return ErrInvalid
+			}
+			re, err := syntax.Parse("^(?:"+matcher.Value+")$", syntax.Perl)
+			if err != nil {
+				return ErrInvalid
+			}
+			if !chargeExpression(re, 1, &remaining) {
+				return ErrCapacity
+			}
+		}
+	}
+	return nil
 }

@@ -214,3 +214,73 @@ func TestLiveAdmission(t *testing.T) {
 	require.Equal(t, 503, busy)
 	require.Equal(t, 403, old)
 }
+
+func TestLiveExpressionBudget(t *testing.T) {
+	r, _, zero := liveFixture(t, "true")
+	sel := scopeSelection()
+	for _, pattern := range []string{"(a{500}b){2}", "node-[0-9]+", "disk{2,}"} {
+		sel.Rules[0].Matchers[0].Operator = "=~"
+		sel.Rules[0].Matchers[0].Value = pattern
+		require.NoError(t, validateExpressions(sel.Rules))
+	}
+	sel.Rules[0].Matchers[0].Value = "["
+	require.ErrorIs(t, validateExpressions(sel.Rules), ErrInvalid)
+	sel.Rules[0].Matchers[0].Value = "(" + strings.Repeat("a", 128) + "){1000}"
+	_, err := r.Apply(0, uuid.NewString(), sel)
+	require.ErrorIs(t, err, ErrCapacity)
+	sel = scopeSelection()
+	for range 10 {
+		rule := scopeSelection().Rules[0]
+		rule.ID = uuid.NewString()
+		rule.Matchers[0].Operator = "!~"
+		rule.Matchers[0].Value = "(abcdefgh){1000}"
+		sel.Rules = append(sel.Rules, rule)
+	}
+	_, err = r.Apply(0, uuid.NewString(), sel)
+	require.ErrorIs(t, err, ErrCapacity)
+	got, _, err := r.Status()
+	require.NoError(t, err)
+	require.Equal(t, zero, got)
+	persisted, err := r.receiver.store.InspectPublication()
+	require.NoError(t, err)
+	require.Equal(t, zero, persisted)
+}
+
+func TestArchiveDoesNotRemoveOutstandingDelivery(t *testing.T) {
+	t.Parallel()
+	s, e, now := fixture(t)
+	cmd := released(t, s, e, now)
+	changed := cmd
+	changed.Reason = "different"
+	require.ErrorIs(t, s.RetireAudit(changed), ErrConflict)
+	require.NoError(t, s.Release(cmd, now))
+	require.NoError(t, s.RetireAudit(cmd))
+	require.NoError(t, s.RetireAudit(cmd))
+	require.ErrorIs(t, s.Release(cmd, now), ErrStale)
+	group := s.deliveries(t)
+	require.Len(t, group, 1)
+	require.Equal(t, &cmd, group[0].Audit)
+}
+
+func TestLiveInvalidStartup(t *testing.T) {
+	t.Parallel()
+	s, _, _ := fixture(t)
+	_, err := s.InitializePublication(Binding{})
+	require.ErrorIs(t, err, ErrInvalid)
+	_, err = Attach(s, Receipt{}, "true", "bad", nil)
+	require.ErrorIs(t, err, ErrInvalid)
+	_, _, err = prepare(Binding{"s", "vm", "g"}, 1, "", scopeSelection())
+	require.ErrorIs(t, err, ErrInvalid)
+	_, _, err = prepare(Binding{"s", "vm", "g"}, 1, uuid.NewString(), Selection{[]string{}, []string{}, []config.PersistenceRule{{ID: uuid.NewString(), Name: "name", DurationSeconds: 60}}})
+	require.Error(t, err)
+	_, err = Open(s.path, true, 1)
+	require.Error(t, err)
+	_, err = Open(s.path, false, 0)
+	require.ErrorIs(t, err, ErrInvalid)
+	path := filepath.Join(t.TempDir(), "missing")
+	_, err = Open(path, false, 1)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.NoError(t, os.WriteFile(path, nil, 0600))
+	_, err = Open(path, false, 1)
+	require.ErrorIs(t, err, ErrInvalid)
+}
