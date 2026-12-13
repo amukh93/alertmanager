@@ -22,7 +22,7 @@ func fixture(t *testing.T) (*Store, Event, time.Time) {
 }
 
 func policy() Policy {
-	return Policy{Types: TypeFilter{true}, CanConfirm: true, Revision: 5, Seconds: 900, Rule: "high-cpu"}
+	return Policy{Types: TypeFilter{true}, Revision: 5, Seconds: 900, Rule: "high-cpu"}
 }
 
 func TestShortPulseAC2(t *testing.T) {

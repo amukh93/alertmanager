@@ -38,7 +38,7 @@ func (s *Store) restore(now time.Time) error {
 				}
 				next := r
 				next.State = Verifying
-				next.VerifyBy = now.Add(2 * time.Minute)
+				next.VerifyBy = now.Add(refreshWindow)
 				if err := s.save(tx, r, next); err != nil {
 					return err
 				}

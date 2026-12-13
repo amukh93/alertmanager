@@ -42,6 +42,9 @@ func (s *Store) renew(e Event, hash [32]byte, now time.Time) (State, error) {
 			return "", err
 		}
 	}
+	if r.State != "" && r.StartsAt.IsZero() != e.StartsAt.IsZero() {
+		return "", ErrConflict
+	}
 	if r.Occurrence != e.Occurrence || r.Clear {
 		return "", nil
 	}
@@ -66,6 +69,9 @@ func (s *Store) renew(e Event, hash [32]byte, now time.Time) (State, error) {
 		r.Hash = hash
 		s.hot[r.Key] = r
 	case Verifying, Unverified:
+		if !e.StartsAt.IsZero() {
+			return "", nil
+		}
 		if e.Continuous {
 			return "", nil
 		}

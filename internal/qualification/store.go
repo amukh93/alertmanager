@@ -64,6 +64,7 @@ func (k Key) valid() bool {
 
 // Event contains a validated, ordered projection. Only an adapter can attest continuity.
 type Event struct {
+	StartsAt time.Time
 	// ConfirmedAt is the trusted source evaluation time, never delivery time.
 	ConfirmedAt time.Time
 
@@ -83,8 +84,8 @@ type Policy struct {
 	// remains on ordinary intake through clear. Pending denotes a bound wait.
 	Owner State `json:"-"`
 
-	Types           TypeFilter `json:"-"`
-	CanConfirm      bool
+	Types TypeFilter `json:"-"`
+
 	Revision        int64
 	Seconds         int
 	Rule            string
@@ -327,7 +328,7 @@ func enqueue(tx *bolt.Tx, r *Row, now time.Time, audit *Release) error {
 // Unverified with ErrConflict means contradictory evidence was fenced durably.
 // Use a pinned Owner for all subsequent events. A new policy is for first admission only.
 func (s *Store) Observe(e Event, p Policy, now time.Time) (State, error) {
-	if p.Owner == Immediate || p.Owner == "" && (!p.Types.Allows(e.Source) || !p.CanConfirm || p.Seconds == 0 || e.Critical && p.CriticalSeconds == 0) {
+	if p.Owner == Immediate || p.Owner == "" && (!p.Types.Allows(e.Source) || p.Seconds == 0 || e.Critical && p.CriticalSeconds == 0) {
 		return Immediate, nil
 	}
 	if e.Continuous && !e.Clear && e.ConfirmedAt.IsZero() || e.ConfirmedAt.After(now) || (p.Owner != "" && p.Owner != Pending) || !e.Source.VerifiedScrape || e.Source.Type != "vmalert" || now.Year() < 1970 || now.Year() > 2200 || !e.Clear && (!e.ValidUntil.After(now) || e.ValidUntil.Sub(now) > 24*time.Hour) || !e.Key.valid() || e.Occurrence == 0 || e.Sequence == 0 || len(e.Payload) > 128<<10 {
@@ -357,6 +358,16 @@ func (s *Store) Observe(e Event, p Policy, now time.Time) (State, error) {
 			return err
 		}
 		r := old
+		if !e.StartsAt.IsZero() {
+			if err := s.observeVM(tx, &r, e, p, now, hash); err != nil {
+				return err
+			}
+			result = r.State
+			return s.save(tx, old, r)
+		}
+		if !old.StartsAt.IsZero() {
+			return ErrConflict
+		}
 		if e.Occurrence < r.Occurrence {
 			return ErrStale
 		}
@@ -573,7 +584,21 @@ func (s *Store) Advance(now time.Time) error {
 				continue
 			}
 			r := old
+			if r.State == Pending && !r.StartsAt.IsZero() {
+				r.State = Verifying
+				r.VerifyBy = r.Deadline.Add(refreshWindow)
+			}
 			if r.State == Verifying && !now.Before(r.VerifyBy) {
+				if !r.StartsAt.IsZero() {
+					r.State = Discarded
+					if err := s.save(tx, old, r); err != nil {
+						return err
+					}
+					if err := removeRecord(tx.Bucket(rows), r.Key.bytes()); err != nil {
+						return err
+					}
+					continue
+				}
 				r.State = Unverified
 			}
 			if r.State == Pending {

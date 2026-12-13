@@ -23,21 +23,21 @@ func TestWholeRules(t *testing.T) {
 	long.DurationSeconds = 300
 	long.ID = "2777bf37-9333-4d2b-96fc-731c346470b5"
 	require.NoError(t, rules.Publish(1, settings, []config.PersistenceRule{first, long}))
-	require.Zero(t, rules.Select(source, labels, false).Seconds)
-	require.Equal(t, 300, rules.Select(source, labels, true).Seconds)
+	require.Zero(t, rules.Select(Source{Type: "vmalert"}, labels).Seconds)
+	require.Equal(t, 300, rules.Select(source, labels).Seconds)
 	labels["severity"] = "critical"
-	require.Zero(t, rules.Select(source, labels, true).Seconds)
+	require.Zero(t, rules.Select(source, labels).Seconds)
 	first.Matchers = append(first.Matchers, config.ManagedInhibitionMatcher{Label: "severity", Operator: "=", Value: "critical"})
 	first.CriticalConfirmed = true
 	require.NoError(t, rules.Publish(2, settings, []config.PersistenceRule{first, long}))
-	require.Equal(t, 60, rules.Select(source, labels, true).Seconds)
-	require.Zero(t, rules.Select(Source{"webhook", true}, labels, true).Seconds)
+	require.Equal(t, 60, rules.Select(source, labels).Seconds)
+	require.Zero(t, rules.Select(Source{"webhook", true}, labels).Seconds)
 	require.ErrorIs(t, rules.Publish(1, settings, []config.PersistenceRule{}), ErrConflict)
 	long.Actions = []string{"ticket"}
 	require.Error(t, rules.Publish(3, settings, []config.PersistenceRule{long}))
-	require.Equal(t, int64(2), rules.Select(source, labels, true).Revision)
+	require.Equal(t, int64(2), rules.Select(source, labels).Revision)
 	require.NoError(t, rules.Publish(3, TypeSettings{}, []config.PersistenceRule{}))
-	require.Zero(t, rules.Select(source, labels, true).Seconds)
+	require.Zero(t, rules.Select(source, labels).Seconds)
 }
 
 func TestSourceAloneCannotSelectEveryAlert(t *testing.T) {

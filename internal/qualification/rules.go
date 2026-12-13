@@ -54,13 +54,13 @@ func (r *Rules) Publish(number int64, settings TypeSettings, input []config.Pers
 
 // Select applies only on the first event of an unbound occurrence. Critical
 // escalation uses the same frozen revision and the shorter applicable wait.
-func (r *Rules) Select(source Source, labels model.LabelSet, canConfirm bool) Policy {
+func (r *Rules) Select(source Source, labels model.LabelSet) Policy {
 	rev := r.current.Load()
-	if !canConfirm || rev == nil || !rev.types.Allows(source) || labels["type"] != "vmalert" {
+	if rev == nil || !rev.types.Allows(source) || labels["type"] != "vmalert" {
 		return Policy{}
 	}
 	critical := strings.EqualFold(string(labels["severity"]), "critical")
-	p := Policy{CanConfirm: true, Types: rev.types, Revision: rev.set.Revision}
+	p := Policy{Types: rev.types, Revision: rev.set.Revision}
 	var future model.LabelSet
 	for _, rule := range rev.set.Candidates(labels) {
 		if rule.CriticalConfirmed {

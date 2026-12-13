@@ -19,7 +19,7 @@ func TestBypassWithoutDatabase(t *testing.T) {
 	t.Parallel()
 	s, e, n := fixture(t)
 	require.NoError(t, s.Close())
-	for _, p := range []Policy{{}, {Seconds: 900}, {CanConfirm: true, Types: TypeFilter{true}}} {
+	for _, p := range []Policy{{}, {Seconds: 900}, {Types: TypeFilter{true}}} {
 		state, err := s.Observe(e, p, n)
 		require.NoError(t, err)
 		require.Equal(t, Immediate, state)
