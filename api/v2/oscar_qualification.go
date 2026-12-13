@@ -65,9 +65,20 @@ func (api *API) capturePage(ctx context.Context, scope *pageScope, fold *oscarCa
 			continue
 		}
 		fp := a.Fingerprint()
-		if _, exists := projected[fp]; exists {
+		if prior, exists := projected[fp]; exists {
+			if !a.Labels.Equal(prior.a.Labels) {
+				iter.Close()
+				return nil, nil, now, q.ErrConflict
+			}
+			// Stable index order breaks exact ties between replicas. A later
+			// deadline reports the longest outstanding wait for this start.
+			if a.StartsAt.Before(prior.a.StartsAt) || a.StartsAt.Equal(prior.a.StartsAt) && !row.Deadline.After(prior.pending.EligibleAt) {
+				continue
+			}
+		}
+		if row.Deadline.IsZero() {
 			iter.Close()
-			return nil, nil, now, q.ErrConflict
+			return nil, nil, now, q.ErrInvalid
 		}
 		projected[fp] = waitProjection{a: a, unknown: row.State == q.Unverified, pending: persistenceAction{
 			Action: string(row.State), Revision: row.Policy.Revision, RuleIDs: []string{row.Policy.Rule}, AdmittedAt: row.FirstSeen.UTC(), EligibleAt: row.Deadline.UTC(),

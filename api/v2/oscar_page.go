@@ -287,12 +287,6 @@ func (api *API) oscarAlertsPage(p ops.GetOscarAlertsPageParams, q url.Values, sc
 			heap.Fix(h, 0)
 		}
 	}
-	for _, wait := range projected {
-		if ctx.Err() != nil {
-			goto done
-		}
-		consider(wait.a, &wait)
-	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -313,10 +307,15 @@ func (api *API) oscarAlertsPage(p ops.GetOscarAlertsPageParams, q url.Values, sc
 					continue
 				}
 				if wait, ok := projected[source.Fingerprint()]; ok {
-					if !source.Labels.Equal(wait.a.Labels) || !source.StartsAt.Equal(wait.a.StartsAt) {
+					if !source.Labels.Equal(wait.a.Labels) {
 						return ops.NewGetOscarAlertsPageInternalServerError().WithPayload("active snapshot unavailable")
 					}
-					continue
+					// A refire can overlap the previous provider lease. Present
+					// the newest occurrence, preferring the wait during handoff.
+					if !source.StartsAt.After(wait.a.StartsAt) {
+						continue
+					}
+					delete(projected, source.Fingerprint())
 				}
 			}
 			a := api.actionView(item.Data)
@@ -327,6 +326,12 @@ func (api *API) oscarAlertsPage(p ops.GetOscarAlertsPageParams, q url.Values, sc
 		}
 	}
 done:
+	for _, wait := range projected {
+		if ctx.Err() != nil {
+			break
+		}
+		consider(wait.a, &wait)
+	}
 	if err = ctx.Err(); err != nil {
 		return ops.NewGetOscarAlertsPageInternalServerError().WithPayload(err.Error())
 	}

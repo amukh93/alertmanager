@@ -116,4 +116,14 @@ func TestNativeQualificationPage(t *testing.T) {
 	require.NoError(t, s.Ack(queue[0].ID))
 	require.Empty(t, read(2, "blue", `{"delivery_controls":["persistence"]}`).Records)
 	require.Len(t, read(2, "blue", "{}").Records, 2)
+	// Two replicas report a new occurrence while the previous lease is live.
+	a.StartsAt = time.Now().UTC()
+	raw, err := json.Marshal(a)
+	require.NoError(t, err)
+	for _, producer := range []string{"replica1", "replica2"} {
+		_, err = s.ObserveVMAlert(q.Key{Scope: "site", Producer: producer, Resource: "cpu"}, q.Source{Type: "vmalert", VerifiedScrape: true}, q.VMAlert{StartsAt: a.StartsAt, EndsAt: a.EndsAt, Payload: raw}, q.Policy{Types: policy, Revision: 4, Rule: "private", Seconds: 60}, a.StartsAt)
+		require.NoError(t, err)
+	}
+	require.Len(t, read(2, "blue", "{}").Records, 2)
+	require.Len(t, read(2, "blue", `{"delivery_controls":["persistence"]}`).Records, 1)
 }
