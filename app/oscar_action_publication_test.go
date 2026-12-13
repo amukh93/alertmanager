@@ -1366,9 +1366,14 @@ func TestOscarPersistenceRecoveryPausedGraph(t *testing.T) {
 	t.Parallel()
 	now := time.Now()
 	member := alert.New(model.Alert{Labels: model.LabelSet{"host": "one"}, StartsAt: now, EndsAt: now.Add(time.Hour)}, now, false)
-	actions := &nativeActions{recovery: &recoveryFixture{}}
-	entered := false
-	ok := actions.finalPublication(actions.snapshot(), []*alert.Alert{member}, []ordinaryContact{{}}, map[*alert.Alert]bool{member: true}, entryTransition{ctx: t.Context()}, func() { entered = true })
-	require.False(t, ok)
-	require.False(t, entered)
+	recovery := &recoveryFixture{}
+	recovery.epoch.Store(1)
+	actions := &nativeActions{recovery: recovery}
+	for _, active := range []bool{true, false} {
+		entered := false
+		ok := actions.finalPublication(actions.snapshot(), []*alert.Alert{member}, []ordinaryContact{{}},
+			map[*alert.Alert]bool{member: active}, entryTransition{ctx: t.Context()}, func() { entered = true })
+		require.False(t, ok)
+		require.False(t, entered)
+	}
 }

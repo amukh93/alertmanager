@@ -705,6 +705,9 @@ func (f *entryTransition) limit(t time.Time) {
 func (a *nativeActions) finalPublication(g *actionGraph, members []*alert.Alert, contacts []ordinaryContact, active map[*alert.Alert]bool, fence entryTransition, enter func()) bool {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
+	if a.recovery != nil && g == nil {
+		return false
+	}
 	var signed, legacy, cohortIssued bool
 	for i, m := range members {
 		if !active[m] {
