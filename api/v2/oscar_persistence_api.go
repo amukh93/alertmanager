@@ -156,7 +156,24 @@ func (p *nativePersistence) status(ready bool) any {
 			oldest = new(e.Persistence.AdmittedAt)
 		}
 	}
-	return map[string]any{"unknown_count": unknown, "oldest_unknown_at": oldest, "runtime_id": p.runtime, "revision": p.active.Revision, "digest": p.active.Digest, "etag": p.etag(), "verified": p.verified, "persisted_revision": p.durable, "durable": p.durable == p.active.Revision && !p.broken, "rules": p.active.Rules, "ready": ready && p.term > 0, "high_water": p.highWater, "limits": map[string]int{"max_rules": 500, "max_matchers": 20, "min_duration_seconds": 1, "max_duration_seconds": 7200}}
+	return map[string]any{"term": p.term,
+		"unknown_count":      unknown,
+		"oldest_unknown_at":  oldest,
+		"runtime_id":         p.runtime,
+		"revision":           p.active.Revision,
+		"digest":             p.active.Digest,
+		"etag":               p.etag(),
+		"verified":           p.verified,
+		"persisted_revision": p.durable,
+		"durable":            p.durable == p.active.Revision && !p.broken,
+		"rules":              p.active.Rules,
+		"ready":              ready && p.term > 0,
+		"high_water":         p.highWater,
+		"limits": map[string]int{"max_rules": 500,
+			"max_matchers":         20,
+			"min_duration_seconds": 1,
+			"max_duration_seconds": 7200},
+	}
 }
 
 const persistencePrefix = "/api/v2/oscar/persistence/"

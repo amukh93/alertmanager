@@ -287,6 +287,16 @@ func TestPersistenceLiveHTTPAC1(t *testing.T) {
 		return w.Code
 	}
 	require.Equal(t, 403, request("GET", "status", "", "", nil))
+	w := httptest.NewRecorder()
+	statusRequest := httptest.NewRequest("GET", persistencePrefix+"status", nil)
+	statusRequest.Header.Set(oscarInhibitionHeader, key)
+	handler.ServeHTTP(w, statusRequest)
+	require.Equal(t, 200, w.Code)
+	var status struct {
+		Term int64 `json:"term"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &status))
+	require.Equal(t, p.term, status.Term)
 	require.Equal(t, 200, request("POST", "validate", key, "", target))
 	require.Empty(t, p.active.Match(a.Labels))
 	prev := p.etag()
