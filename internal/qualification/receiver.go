@@ -14,12 +14,12 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/common/model"
 
 	"github.com/prometheus/alertmanager/alert"
-	"github.com/prometheus/alertmanager/config"
 )
 
 // Submit receives ordinary alerts and accepted live renewals only. It must
@@ -36,7 +36,7 @@ type Receiver struct {
 	now                    func() time.Time
 
 	mu       sync.Mutex
-	rules    Rules
+	policy   atomic.Pointer[compiledPolicy]
 	since    time.Time
 	ordinary map[Key]ordinaryStart
 }
@@ -46,21 +46,11 @@ type ordinaryStart struct {
 	cleared bool
 }
 
-func NewReceiver(store *Store, scope, producer, group, token string, submit Submit) (*Receiver, error) {
+func newReceiver(store *Store, scope, producer, group, token string, submit Submit) (*Receiver, error) {
 	if store == nil || submit == nil || !(Key{scope, producer, group}).valid() || len(token) < 32 || strings.ContainsAny(token, " \t\r\n") {
 		return nil, ErrInvalid
 	}
 	return &Receiver{store: store, scope: scope, producer: producer, group: group, credential: sha256.Sum256([]byte("Bearer " + token)), submit: submit, now: time.Now, ordinary: make(map[Key]ordinaryStart)}, nil
-}
-
-func (r *Receiver) Publish(revision int64, settings TypeSettings, rules []config.PersistenceRule) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if err := r.rules.Publish(revision, settings, rules); err != nil {
-		return err
-	}
-	r.since = r.now()
-	return nil
 }
 
 type sample struct {
@@ -151,9 +141,13 @@ func (r *Receiver) receive(ctx context.Context, item sample, now time.Time) erro
 	if known && (a.StartsAt.Before(old.start) || a.StartsAt.Equal(old.start) && old.cleared && a.EndsAt.After(now)) {
 		return nil
 	}
+	current := r.policy.Load()
+	if current == nil {
+		return ErrConflict
+	}
 	var p Policy
-	if a.StartsAt.After(r.since) && (!known || a.StartsAt.After(old.start)) {
-		p = r.rules.Select(source, item.alert.Labels)
+	if current.enabled && a.StartsAt.After(current.since) && a.StartsAt.After(r.since) && (!known || a.StartsAt.After(old.start)) {
+		p = current.rules.Select(source, item.alert.Labels)
 	}
 	state, err := r.store.ObserveVMAlert(item.key, source, a, p, now)
 	if errors.Is(err, ErrStale) {

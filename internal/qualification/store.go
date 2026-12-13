@@ -138,9 +138,10 @@ type Delivery struct {
 
 // Store serializes transitions and keeps outbound commands in the same transaction.
 type Store struct {
-	running atomic.Bool
-	vmBound sync.Map
-	marks   map[Key]mark
+	attached atomic.Bool
+	running  atomic.Bool
+	vmBound  sync.Map
+	marks    map[Key]mark
 
 	db     *bolt.DB
 	path   string

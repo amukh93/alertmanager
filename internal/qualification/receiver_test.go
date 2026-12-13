@@ -230,3 +230,19 @@ func TestReceiverTLSProvider(t *testing.T) {
 	_, err = alerts.Get(held.Fingerprint())
 	require.Error(t, err)
 }
+
+// Volatile publication is reserved for isolated receiver tests.
+var NewReceiver = newReceiver
+
+func (r *Receiver) Publish(revision int64, settings TypeSettings, rules []config.PersistenceRule) error {
+	current := r.policy.Load()
+	if current != nil && current.receipt.Revision >= revision {
+		return ErrConflict
+	}
+	next := &compiledPolicy{enabled: true, since: r.now(), receipt: Receipt{Revision: revision}}
+	if err := next.rules.Publish(revision, settings, rules); err != nil {
+		return err
+	}
+	r.policy.Store(next)
+	return nil
+}
