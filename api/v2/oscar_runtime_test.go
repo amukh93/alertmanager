@@ -204,7 +204,15 @@ func TestWholeAlertTrial(t *testing.T) {
 	require.True(t, deadline.Equal(state(long, "verifying")))
 	check("restart")
 	require.Less(t, time.Until(deadline), 5*time.Second)
-	time.Sleep(max(0, time.Until(deadline)) + 50*time.Millisecond)
+	// Give both one-second workers multiple turns, then force a completed
+	// maintenance pass even if the scheduler delayed a timer tick.
+	time.Sleep(max(0, time.Until(deadline)) + 4*time.Second)
+	require.NoError(t, r.store.Advance(time.Now()))
+	require.True(t, deadline.Equal(state(long, "verifying")))
+	beforeRefresh, err := r.store.Outbox(4)
+	require.NoError(t, err)
+	require.Empty(t, beforeRefresh)
+	require.Zero(t, acks.Load())
 	check("awaiting-refresh")
 	long.EndsAt = long.EndsAt.Add(time.Minute)
 	post(long)
