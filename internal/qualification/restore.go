@@ -11,7 +11,7 @@ import (
 )
 
 // restore marks pending waits in bounded batches before exposing the store.
-// Already verifying rows keep their original window across repeated crashes.
+// A verification window can only shrink across repeated crashes.
 func (s *Store) restore(now time.Time) error {
 	var after []byte
 	for {
@@ -36,18 +36,24 @@ func (s *Store) restore(now time.Time) error {
 				if r.vmBound() {
 					s.vmBound.Store(r.Key, struct{}{})
 				}
-				if r.State != Pending {
+				if r.State != Pending && (r.State != Verifying || r.StartsAt.IsZero()) {
 					continue
 				}
 				next := r
 				next.State = Verifying
 				next.VerifyBy = now.Add(refreshWindow)
+				if r.State == Verifying && r.VerifyBy.Before(next.VerifyBy) {
+					next.VerifyBy = r.VerifyBy
+				}
 				if !r.StartsAt.IsZero() {
 					// Recovery must not revive a wait that would already have expired
 					// had the timer worker run before shutdown.
 					if cutoff := r.Deadline.Add(refreshWindow); cutoff.Before(next.VerifyBy) {
 						next.VerifyBy = cutoff
 					}
+				}
+				if r.State == Verifying && !next.VerifyBy.Before(r.VerifyBy) {
+					continue
 				}
 				if err := s.save(tx, r, next); err != nil {
 					return err

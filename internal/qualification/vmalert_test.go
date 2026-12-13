@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	bolt "go.etcd.io/bbolt"
 )
 
 var vmSource = Source{Type: "vmalert", VerifiedScrape: true}
@@ -354,4 +355,59 @@ func TestVMUnboundBypassAndLaterClear(t *testing.T) {
 	state, err := s.ObserveVMAlert(e.Key, vmSource, a, Policy{}, n)
 	require.NoError(t, err)
 	require.Equal(t, Immediate, state)
+}
+
+func TestVMExistingVerificationWindow(t *testing.T) {
+	t.Parallel()
+	for _, advance := range []bool{false, true} {
+		s, e, n := fixture(t)
+		a := VMAlert{StartsAt: n, EndsAt: n.Add(time.Minute)}
+		_, err := s.ObserveVMAlert(e.Key, vmSource, a, policy(), n)
+		require.NoError(t, err)
+		// Model a previously stored unbounded recovery window.
+		require.NoError(t, s.db.Update(func(tx *bolt.Tx) error {
+			old, err := s.load(tx, e.Key)
+			if err != nil {
+				return err
+			}
+			next := old
+			next.State = Verifying
+			next.VerifyBy = n.Add(20 * time.Minute)
+			return s.save(tx, old, next)
+		}))
+		now := n.Add(18 * time.Minute)
+		r := restart(t, s, now)
+		require.Equal(t, n.Add(17*time.Minute), r.rows(t)[0].VerifyBy)
+		if advance {
+			require.NoError(t, r.Advance(now))
+		}
+		a.EndsAt = now.Add(time.Minute)
+		state, err := r.ObserveVMAlert(e.Key, vmSource, a, Policy{}, now)
+		require.NoError(t, err)
+		require.Equal(t, Immediate, state)
+		require.Empty(t, r.rows(t))
+		require.Empty(t, r.deliveries(t))
+	}
+}
+
+func TestVMEligibleAtCutoff(t *testing.T) {
+	t.Parallel()
+	for _, tick := range []bool{false, true} {
+		s, e, n := fixture(t)
+		a := VMAlert{StartsAt: n, EndsAt: n.Add(time.Minute)}
+		_, err := s.ObserveVMAlert(e.Key, vmSource, a, policy(), n)
+		require.NoError(t, err)
+		r := restart(t, s, n.Add(16*time.Minute))
+		at := n.Add(17 * time.Minute)
+		require.Equal(t, at, r.rows(t)[0].VerifyBy)
+		if tick {
+			require.NoError(t, r.Advance(at))
+		}
+		a.EndsAt = at.Add(time.Minute)
+		state, err := r.ObserveVMAlert(e.Key, vmSource, a, policy(), at)
+		require.NoError(t, err)
+		require.Equal(t, Pending, state)
+		require.Equal(t, at, r.rows(t)[0].FirstSeen)
+		require.Empty(t, r.deliveries(t))
+	}
 }
