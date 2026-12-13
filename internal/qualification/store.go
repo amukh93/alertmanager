@@ -14,6 +14,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -137,6 +138,7 @@ type Delivery struct {
 
 // Store serializes transitions and keeps outbound commands in the same transaction.
 type Store struct {
+	running atomic.Bool
 	vmBound sync.Map
 	marks   map[Key]mark
 
@@ -373,6 +375,9 @@ func (s *Store) Observe(e Event, p Policy, now time.Time) (State, error) {
 		if !e.StartsAt.IsZero() {
 			if err := s.observeVM(tx, &r, e, p, now, hash); err != nil {
 				if errors.Is(err, errBypassVM) {
+					if old.Head != "" || old.Tail != "" || old.State == Qualified || old.State == Accepted {
+						return ErrConflict
+					}
 					result = Immediate
 					if e.Occurrence == old.Occurrence {
 						// An expired wait has transferred to ordinary ownership.
@@ -785,6 +790,10 @@ func (s *Store) group(tx *bolt.Tx, k, v []byte) ([]Delivery, error) {
 // Outbox rotates across resources. The soft command limit may be exceeded by
 // one to keep a known firing and its clear together.
 func (s *Store) Outbox(limit int) ([]Delivery, error) {
+	return s.outbox(limit, 1024)
+}
+
+func (s *Store) outbox(limit, scanLimit int) ([]Delivery, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -806,7 +815,7 @@ func (s *Store) Outbox(limit int) ([]Delivery, error) {
 			k, v = c.First()
 		}
 		start := bytes.Clone(k)
-		for scanned := 0; k != nil && scanned < 1024; scanned++ {
+		for scanned := 0; k != nil && scanned < scanLimit; scanned++ {
 			next = bytes.Clone(k)
 			group, err := s.group(tx, k, v)
 			if err != nil {
@@ -836,38 +845,53 @@ func (s *Store) Outbox(limit int) ([]Delivery, error) {
 
 // Ack retires only the exact head command, preserving accepted routing through clear.
 func (s *Store) Ack(id string) error {
+	return s.ackGroup(context.Background(), []string{id})
+}
+
+func (s *Store) ackGroup(ctx context.Context, ids []string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
 	return s.db.Update(func(tx *bolt.Tx) error {
-		b := tx.Bucket(queue)
-		raw := b.Get([]byte(id))
-		if raw == nil {
-			return nil
-		}
-		var d Delivery
-		if err := read(raw, &d); err != nil {
-			return err
-		}
-		old, err := s.load(tx, d.Key)
-		if err != nil {
-			return err
-		}
-		if old.Head != id || d.ID != id || old.Occurrence != d.Occurrence {
-			return ErrConflict
-		}
-		next := old
-		next.Head = old.Tail
-		next.Tail = ""
-		if next.Head == "" {
-			next.State = Accepted
-			if d.Clear {
-				next.State = Discarded
+		for _, id := range ids {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := s.ack(tx, id); err != nil {
+				return err
 			}
 		}
-		if err := b.Delete([]byte(id)); err != nil {
-			return err
-		}
-		return s.save(tx, old, next)
+		return ctx.Err()
 	})
+}
+
+func (s *Store) ack(tx *bolt.Tx, id string) error {
+	b := tx.Bucket(queue)
+	raw := b.Get([]byte(id))
+	if raw == nil {
+		return nil
+	}
+	var d Delivery
+	if err := read(raw, &d); err != nil {
+		return err
+	}
+	old, err := s.load(tx, d.Key)
+	if err != nil {
+		return err
+	}
+	if old.Head != id || d.ID != id || old.Occurrence != d.Occurrence {
+		return ErrConflict
+	}
+	next := old
+	next.Head = old.Tail
+	next.Tail = ""
+	if next.Head == "" {
+		next.State = Accepted
+		if d.Clear {
+			next.State = Discarded
+		}
+	}
+	if err := b.Delete([]byte(id)); err != nil {
+		return err
+	}
+	return s.save(tx, old, next)
 }
