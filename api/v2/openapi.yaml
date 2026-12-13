@@ -465,6 +465,10 @@ paths:
           name: quick_search
           type: string
         - in: query
+          name: delivery_controls
+          description: Comma-separated intersection of silenced, inhibited, persistence and unknown.
+          type: string
+        - in: query
           name: grid_filter
           type: string
         - in: query
@@ -1178,6 +1182,11 @@ definitions:
         type: object
         additionalProperties:
           $ref: '#/definitions/oscarAlertTiming'
+      delivery_controls_by_fingerprint:
+        type: object
+        description: Independent silenced, inhibited and unknown flags, pending actions and server_time for each selected fingerprint.
+        additionalProperties:
+          type: object
       source_severity_by_fingerprint:
         type: object
         description: Source severity from the same sampled alert, present when it differs from the effective severity.

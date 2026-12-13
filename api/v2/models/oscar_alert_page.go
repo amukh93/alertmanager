@@ -38,6 +38,9 @@ type OscarAlertPage struct {
 	// Required: true
 	ContractVersion *int64 `json:"contract_version"`
 
+	// Independent silenced, inhibited and unknown flags, pending actions and server_time for each selected fingerprint.
+	DeliveryControlsByFingerprint map[string]any `json:"delivery_controls_by_fingerprint,omitempty"`
+
 	// records
 	// Required: true
 	Records GettableAlerts `json:"records"`

@@ -581,6 +581,12 @@ func init() {
           },
           {
             "type": "string",
+            "description": "Comma-separated intersection of silenced, inhibited, persistence and unknown.",
+            "name": "delivery_controls",
+            "in": "query"
+          },
+          {
+            "type": "string",
             "name": "grid_filter",
             "in": "query"
           },
@@ -1719,6 +1725,13 @@ func init() {
         "contract_version": {
           "type": "integer",
           "format": "int64"
+        },
+        "delivery_controls_by_fingerprint": {
+          "description": "Independent silenced, inhibited and unknown flags, pending actions and server_time for each selected fingerprint.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "object"
+          }
         },
         "records": {
           "$ref": "#/definitions/gettableAlerts"
@@ -3231,6 +3244,12 @@ func init() {
           },
           {
             "type": "string",
+            "description": "Comma-separated intersection of silenced, inhibited, persistence and unknown.",
+            "name": "delivery_controls",
+            "in": "query"
+          },
+          {
+            "type": "string",
             "name": "grid_filter",
             "in": "query"
           },
@@ -4563,6 +4582,13 @@ func init() {
         "contract_version": {
           "type": "integer",
           "format": "int64"
+        },
+        "delivery_controls_by_fingerprint": {
+          "description": "Independent silenced, inhibited and unknown flags, pending actions and server_time for each selected fingerprint.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "object"
+          }
         },
         "records": {
           "$ref": "#/definitions/gettableAlerts"

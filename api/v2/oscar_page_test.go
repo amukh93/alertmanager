@@ -79,6 +79,14 @@ func TestOscarPageReportsTimeMuteOnOneOfMultipleRoutes(t *testing.T) {
 	require.Len(t, page.Records, 1)
 	require.Equal(t, "active", page.Records[0].Status.State)
 	require.Equal(t, []string{"quiet"}, page.Timing[a.Fingerprint().String()].MutedBy)
+	for query, code := range map[string]int{"silenced,inhibited": 200, "persistence": 200, "silenced,silenced": 400, "pending": 400} {
+		w := httptest.NewRecorder()
+		api.Handler.ServeHTTP(w, httptest.NewRequest("GET", "/api/v2/oscar/alerts/page?delivery_controls="+query, nil))
+		require.Equal(t, code, w.Code, query)
+		if code == 200 {
+			require.Contains(t, w.Body.String(), `"total_records":0`)
+		}
+	}
 	for _, tc := range []struct {
 		state string
 		count int
@@ -563,4 +571,26 @@ func TestEffectiveFingerprintCollisionThroughReadHandlersAndTiming(t *testing.T)
 		}
 	}
 	require.True(t, foundTarget)
+}
+
+func TestPersistencePreviewDoesNotApply(t *testing.T) {
+	api, a, _, _ := persistenceFixture(t)
+	store, err := mem.NewAlerts(t.Context(), time.Minute, 0, nil, promslog.NewNopLogger(), eventrecorder.NopRecorder(), prometheus.NewRegistry(), nil)
+	require.NoError(t, err)
+	t.Cleanup(store.Close)
+	api.alerts = store
+	require.NoError(t, store.Put(t.Context(), a))
+	set := api.persistence.active
+	result, err := api.persistencePreview(set, set.Rules[0].ID, nil)
+	require.NoError(t, err)
+	body := result.(map[string]any)
+	require.Equal(t, 1, body["match_count"])
+	require.Equal(t, []string{set.Rules[1].ID}, body["overlap_ids"])
+	effects := body["effects"].([]previewEffect)
+	require.Equal(t, "ticket", effects[1].Action)
+	require.Equal(t, 1800, effects[1].Duration)
+	require.Equal(t, 900, effects[0].Duration)
+	require.Zero(t, effects[0].Critical)
+	_, err = api.persistencePreview(set, "missing", nil)
+	require.Error(t, err)
 }
