@@ -12,7 +12,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/common/promslog"
+	"net/http"
+
+	"github.com/prometheus/alertmanager/alert"
 	"github.com/prometheus/alertmanager/config"
+	"github.com/prometheus/alertmanager/eventrecorder"
+	"github.com/prometheus/alertmanager/provider/mem"
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/require"
 )
@@ -55,6 +62,10 @@ func TestReceiver(t *testing.T) {
 	}
 	a, b := sample("a"), sample("b")
 	require.Equal(t, 401, post("bad", a))
+	require.Equal(t, 400, post(token, a, a))
+	brief := sample("short")
+	brief.EndsAt = now.Add(5 * time.Second)
+	require.Equal(t, 503, post(token, brief))
 	b.Labels["alertgroup"] = "other"
 	require.Equal(t, 400, post(token, a, b))
 	b.Labels["alertgroup"] = "infra"
@@ -97,6 +108,20 @@ func TestReceiver(t *testing.T) {
 	require.NoError(t, db.Close())
 	require.Equal(t, 200, post(token, sample("ordinary")))
 	require.Len(t, sent, 4)
+	// The receiver can rotate its ordinary cache without depending on storage.
+	old := sample("old")
+	require.Equal(t, 200, post(token, old))
+	for i := 0; i <= db.limit; i++ {
+		require.Equal(t, 200, post(token, sample(strings.Repeat("x", i+1))))
+	}
+	require.NoError(t, r.Publish(3, settings, rules))
+	require.Equal(t, 200, post(token, old))
+	count := len(sent)
+	clearOld := old
+	clearOld.EndsAt = now
+	require.Equal(t, 200, post(token, clearOld))
+	require.Equal(t, 200, post(token, old))
+	require.Len(t, sent, count+1)
 }
 
 func TestExpiredReceiverFence(t *testing.T) {
@@ -127,4 +152,81 @@ func TestExpiredReceiverFence(t *testing.T) {
 		}
 		require.Empty(t, db.deliveries(t))
 	}
+}
+
+func TestExpiredOriginalLease(t *testing.T) {
+	t.Parallel()
+	for _, enabled := range []bool{false, true} {
+		s, e, n := fixture(t)
+		a := VMAlert{StartsAt: n, EndsAt: n.Add(time.Hour)}
+		_, err := s.ObserveVMAlert(e.Key, vmSource, a, policy(), n)
+		require.NoError(t, err)
+		at := n.Add(18 * time.Minute)
+		require.NoError(t, s.Advance(at))
+		db := restart(t, s, at)
+		var p Policy
+		if enabled {
+			p = policy()
+		}
+		_, err = db.ObserveVMAlert(e.Key, vmSource, a, p, at)
+		require.ErrorIs(t, err, ErrStale)
+		a.EndsAt = a.EndsAt.Add(time.Minute)
+		state, err := db.ObserveVMAlert(e.Key, vmSource, a, p, at)
+		require.NoError(t, err)
+		if enabled {
+			require.Equal(t, Pending, state)
+		} else {
+			require.Equal(t, Immediate, state)
+		}
+	}
+}
+
+func TestReceiverTLSProvider(t *testing.T) {
+	t.Parallel()
+	s, _, _ := fixture(t)
+	alerts, err := mem.NewAlerts(t.Context(), time.Minute, 0, nil, promslog.NewNopLogger(), eventrecorder.NopRecorder(), prometheus.NewRegistry(), nil)
+	require.NoError(t, err)
+	t.Cleanup(alerts.Close)
+	token := strings.Repeat("b", 32)
+	r, err := NewReceiver(s, "site", "producer", "infra", token, func(ctx context.Context, a model.Alert) error {
+		stored := alert.New(a, time.Now(), false)
+		stored.EndTimeSource = alert.EndTimeSourceSender
+		return alerts.Put(ctx, stored)
+	})
+	require.NoError(t, err)
+	now := time.Now()
+	r.now = func() time.Time { return now }
+	rules := []config.PersistenceRule{{ID: "1777bf37-9333-4d2b-96fc-731c346470b5", Name: "cpu", DurationSeconds: 60, Matchers: []config.ManagedInhibitionMatcher{{Label: "alertname", Operator: "=", Value: "cpu"}}}}
+	require.NoError(t, r.Publish(1, TypeSettings{Included: []string{"vmalert"}}, rules))
+	server := httptest.NewTLSServer(r)
+	defer server.Close()
+	now = now.Add(time.Second)
+	held := model.Alert{Labels: model.LabelSet{"type": "vmalert", "alertgroup": "infra", "alertname": "cpu"}, StartsAt: now, EndsAt: now.Add(5 * time.Minute)}
+	other := held
+	other.Labels = held.Labels.Clone()
+	other.Labels["alertname"] = "disk"
+	send := func(batch ...model.Alert) {
+		body, err := json.Marshal(batch)
+		require.NoError(t, err)
+		req, err := http.NewRequestWithContext(t.Context(), "POST", server.URL+"/api/v2/alerts", bytes.NewReader(body))
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := server.Client().Do(req)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		require.Equal(t, 200, resp.StatusCode)
+	}
+	send(held, other)
+	_, err = alerts.Get(other.Fingerprint())
+	require.NoError(t, err)
+	_, err = alerts.Get(held.Fingerprint())
+	require.Error(t, err)
+	require.Len(t, s.rows(t), 1)
+	now = now.Add(time.Second)
+	held.EndsAt = now
+	send(held)
+	require.Empty(t, s.rows(t))
+	require.Empty(t, s.deliveries(t))
+	_, err = alerts.Get(held.Fingerprint())
+	require.Error(t, err)
 }

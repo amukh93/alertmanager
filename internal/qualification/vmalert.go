@@ -105,6 +105,12 @@ func (s *Store) observeVM(tx *bolt.Tx, r *Row, e Event, p Policy, now time.Time,
 		*r = next
 		return nil
 	}
+	if !e.Clear && (e.Sequence <= max(r.Sequence, r.Watermark) || now.Before(r.FirstSeen)) {
+		return ErrStale
+	}
+	if e.Clear && (e.ValidUntil.Equal(r.ValidUntil) || uint64(e.ValidUntil.UnixNano()) == r.Watermark) {
+		return ErrStale
+	}
 	if r.State == Discarded && r.Expired {
 		if e.Clear {
 			r.Expired = false
@@ -128,9 +134,6 @@ func (s *Store) observeVM(tx *bolt.Tx, r *Row, e Event, p Policy, now time.Time,
 		return ErrStale
 	}
 	if e.Clear {
-		if e.ValidUntil.Equal(r.ValidUntil) || uint64(e.ValidUntil.UnixNano()) == r.Watermark {
-			return ErrStale
-		}
 		r.Event = e
 		r.Hash = hash
 		if held(r.State) {
@@ -138,9 +141,6 @@ func (s *Store) observeVM(tx *bolt.Tx, r *Row, e Event, p Policy, now time.Time,
 			return nil
 		}
 		return enqueue(tx, r, now, nil)
-	}
-	if e.Sequence <= max(r.Sequence, r.Watermark) || now.Before(r.FirstSeen) {
-		return ErrStale
 	}
 	if !held(r.State) {
 		return ErrConflict

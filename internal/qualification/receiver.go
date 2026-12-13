@@ -16,8 +16,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/prometheus/alertmanager/config"
 	"github.com/prometheus/common/model"
+
+	"github.com/prometheus/alertmanager/alert"
+	"github.com/prometheus/alertmanager/config"
 )
 
 // Submit receives ordinary alerts and accepted live renewals only. It must
@@ -79,7 +81,12 @@ func (r *Receiver) decode(body io.Reader, now time.Time) ([]sample, error) {
 	batch := make([]sample, 0, len(alerts))
 	seen := make(map[Key]bool)
 	for _, a := range alerts {
-		if a.Validate() != nil || a.Labels["alertname"] == "" || string(a.Labels["alertgroup"]) != r.group || a.Labels["type"] != "vmalert" || a.StartsAt.Unix() <= 0 || a.StartsAt.After(now) || a.EndsAt.IsZero() || a.EndsAt.After(now.Add(24*time.Hour)) {
+		for k, v := range a.Labels {
+			if v == "" {
+				delete(a.Labels, k)
+			}
+		}
+		if alert.Validate(&a) != nil || a.Labels["alertname"] == "" || string(a.Labels["alertgroup"]) != r.group || a.Labels["type"] != "vmalert" || a.StartsAt.Unix() <= 0 || a.StartsAt.After(now) || a.EndsAt.IsZero() || a.EndsAt.After(now.Add(24*time.Hour)) {
 			return nil, ErrInvalid
 		}
 		if a.EndsAt.After(now) && a.EndsAt.Sub(now) < 30*time.Second {
