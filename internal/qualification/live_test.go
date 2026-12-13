@@ -120,6 +120,11 @@ func TestLiveProtocol(t *testing.T) {
 	server = active
 	require.Equal(t, "apply", send(cmd, key, 200).Operation)
 	require.Equal(t, "apply", send(cmd, key, 200).Operation)
+	changed := scopeSelection()
+	changed.Rules[0].DurationSeconds++
+	_, different, err := prepare(zero.Binding, 1, id, changed)
+	require.NoError(t, err)
+	require.Equal(t, "rejected", send(liveCommand{"apply", zero, id, different.Digest, &changed}, key, 200).Operation)
 	require.NoError(t, r.receiver.store.Close())
 	empty := Selection{[]string{}, []string{}, []config.PersistenceRule{}}
 	next := uuid.NewString()
@@ -127,4 +132,85 @@ func TestLiveProtocol(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "reconcile", send(liveCommand{"apply", rec.Receipt, next, disabled.Digest, &empty}, key, 200).Operation)
 	require.Equal(t, "reconcile", send(cmd, key, 200).Operation)
+}
+
+func TestLiveMalformed(t *testing.T) {
+	r, server, zero := liveFixture(t, "true")
+	_, err := r.PublicationHandler([]byte("short"))
+	require.ErrorIs(t, err, ErrInvalid)
+	send := func(raw []byte, stamp int64, modify func(*http.Request), want int) {
+		t.Helper()
+		req, err := http.NewRequest("POST", server.URL+livePath, bytes.NewReader(raw))
+		require.NoError(t, err)
+		prefix := fmt.Sprintf("%d.%032x", stamp, 1)
+		req.Header.Set(proofHeader, prefix+"."+liveMAC(bytes.Repeat([]byte("p"), 32), "request", prefix, raw))
+		if modify != nil {
+			modify(req)
+		}
+		resp, err := server.Client().Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, want, resp.StatusCode)
+	}
+	now := time.Now().Unix()
+	send([]byte("{"), now, nil, 400)
+	send([]byte("{}"), now, nil, 400)
+	send([]byte(`{"Operation":"apply","Operation":"status"}`), now, nil, 400)
+	send([]byte("{}"), now-60, nil, 403)
+	send([]byte("{}"), now, func(req *http.Request) { req.Header.Set(proofHeader, "bad") }, 403)
+	send([]byte("{}"), now, func(req *http.Request) { req.Header.Add(proofHeader, "bad") }, 403)
+	send([]byte("{}"), now, func(req *http.Request) { req.URL.RawQuery = "extra=true" }, 403)
+	send(make([]byte, (2<<20)+1), now, nil, 400)
+	for _, cmd := range []liveCommand{
+		{Operation: "status", Expected: zero},
+		{Operation: "apply", Expected: zero},
+		{Operation: "delete", Expected: zero},
+	} {
+		require.Equal(t, "rejected", r.execute(cmd).Operation)
+	}
+	got, _, err := r.Status()
+	require.NoError(t, err)
+	require.Equal(t, zero, got)
+}
+
+type deadlineRecorder struct{ *httptest.ResponseRecorder }
+
+func (deadlineRecorder) SetReadDeadline(time.Time) error  { return nil }
+func (deadlineRecorder) SetWriteDeadline(time.Time) error { return nil }
+
+type pausedReader struct{ started, resume chan struct{} }
+
+func (r pausedReader) Read([]byte) (int, error) {
+	close(r.started)
+	<-r.resume
+	return 0, io.EOF
+}
+
+func TestLiveAdmission(t *testing.T) {
+	r, _, _ := liveFixture(t, "true")
+	h, err := r.PublicationHandler(bytes.Repeat([]byte("p"), 32))
+	require.NoError(t, err)
+	request := func(minor int, reader io.Reader) int {
+		req := httptest.NewRequest("POST", "https://native"+livePath, reader)
+		req.RequestURI = livePath
+		req.ProtoMinor = minor
+		req.Header.Set(proofHeader, fmt.Sprintf("%d.%032x.%064x", time.Now().Unix(), 1, 1))
+		w := deadlineRecorder{httptest.NewRecorder()}
+		h.ServeHTTP(w, req)
+		return w.Code
+	}
+	paused := pausedReader{make(chan struct{}), make(chan struct{})}
+	done := make(chan int, 1)
+	go func() { done <- request(1, paused) }()
+	select {
+	case <-paused.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("handler did not begin reading")
+	}
+	busy := request(1, nil)
+	old := request(0, nil)
+	close(paused.resume)
+	require.Equal(t, 403, <-done)
+	require.Equal(t, 503, busy)
+	require.Equal(t, 403, old)
 }

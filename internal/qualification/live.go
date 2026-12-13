@@ -87,7 +87,7 @@ func (r *ManagedReceiver) PublicationHandler(secret []byte) (http.Handler, error
 		w.Header().Set("Connection", "close")
 		ctl := http.NewResponseController(w)
 		start := time.Now()
-		if req.TLS == nil || req.ProtoMajor != 1 || req.Method != "POST" || req.RequestURI != livePath ||
+		if req.TLS == nil || req.ProtoMajor != 1 || req.ProtoMinor != 1 || req.Method != "POST" || req.RequestURI != livePath ||
 			len(req.Header.Values(proofHeader)) != 1 || len(req.Header.Values("Content-Encoding")) != 0 ||
 			ctl.SetReadDeadline(start.Add(2*time.Second)) != nil || ctl.SetWriteDeadline(start.Add(4*time.Second)) != nil {
 			w.WriteHeader(http.StatusForbidden)
