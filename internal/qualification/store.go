@@ -157,7 +157,18 @@ type Store struct {
 func Open(path string, create bool, limit int) (*Store, error) {
 	return openAt(path, create, limit, time.Now())
 }
+
+// OpenPinned verifies the independently confirmed publication before restoring
+// timers, so a mismatched deployment cannot mutate another binding's waits.
+func OpenPinned(path string, limit int, expected Receipt) (*Store, error) {
+	return openVerified(path, false, limit, time.Now(), &expected)
+}
+
 func openAt(path string, create bool, limit int, now time.Time) (*Store, error) {
+	return openVerified(path, create, limit, now, nil)
+}
+
+func openVerified(path string, create bool, limit int, now time.Time, expected *Receipt) (*Store, error) {
 	if limit <= 0 {
 		return nil, ErrInvalid
 	}
@@ -197,6 +208,13 @@ func openAt(path string, create bool, limit int, now time.Time) (*Store, error) 
 		}
 		return nil
 	})
+	if err == nil && expected != nil {
+		var actual Receipt
+		actual, err = s.InspectPublication()
+		if err == nil && actual != *expected {
+			err = ErrConflict
+		}
+	}
 	if err == nil && !create {
 		err = s.restore(now)
 	}
