@@ -65,12 +65,13 @@ func (sel Selection) validate() error {
 	}
 	total := 0
 	for _, r := range sel.Rules {
-		if len(r.ID) != 36 || len(r.Name) > 256 || !utf8.ValidString(r.Name) || r.Actions != nil || len(r.Matchers) > config.ManagedInhibitionMaxMatchers {
+		if len(r.ID) != 36 || !utf8.ValidString(r.ID) || len(r.Name) > 256 || !utf8.ValidString(r.Name) || r.Actions != nil || len(r.Matchers) > config.ManagedInhibitionMaxMatchers {
 			return ErrInvalid
 		}
 		total += len(r.Name) + len(r.ID)
 		for _, m := range r.Matchers {
-			if len(m.Label) > 256 || len(m.Operator) > 2 || len(m.Value) > 1024 {
+			if len(m.Label) > 256 || len(m.Operator) > 2 || len(m.Value) > 1024 ||
+				!utf8.ValidString(m.Label) || !utf8.ValidString(m.Operator) || !utf8.ValidString(m.Value) {
 				return ErrInvalid
 			}
 			total += len(m.Label) + len(m.Value) + len(m.Operator)

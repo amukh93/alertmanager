@@ -4,7 +4,10 @@
 package qualification
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -114,6 +117,20 @@ func TestPublicationRaceAndFence(t *testing.T) {
 	_, _, err = r.Status()
 	require.ErrorIs(t, err, ErrConflict)
 	require.ErrorIs(t, r.receiver.receive(context.Background(), sample{}, time.Now()), ErrConflict)
+	now := time.Now().UTC().Truncate(time.Second)
+	a := model.Alert{Labels: model.LabelSet{"type": "vmalert", "alertgroup": "g", "alertname": "cpu"}, StartsAt: now, EndsAt: now.Add(5 * time.Minute)}
+	raw, err := json.Marshal([]model.Alert{a})
+	require.NoError(t, err)
+	batch, err := r.receiver.decode(bytes.NewReader(raw), now)
+	require.NoError(t, err)
+	for _, start := range []time.Time{now, now.Add(time.Second)} {
+		r.receiver.ordinary[batch[0].key] = ordinaryStart{start, true}
+		req := httptest.NewRequest("POST", "https://receiver/api/v2/alerts", bytes.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer "+strings.Repeat("x", 32))
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		require.Equal(t, 503, w.Code)
+	}
 }
 
 func TestPublicationInvalid(t *testing.T) {
@@ -124,6 +141,8 @@ func TestPublicationInvalid(t *testing.T) {
 	r := attachTest(t, s, zero, "true")
 	for _, mutate := range []func(*Selection){
 		func(x *Selection) { x.Excluded = nil },
+		func(x *Selection) { x.Rules[0].Matchers[0].Value = "bad\xff" },
+		func(x *Selection) { x.Rules[0].Matchers[0].Label = "bad\xff" },
 		func(x *Selection) { x.Included = []string{"smtp"} },
 		func(x *Selection) { x.Rules[0].Actions = []string{} },
 		func(x *Selection) { x.Rules[0].Name = "\xff" },

@@ -27,14 +27,17 @@ func TestPairedDelivery(t *testing.T) {
 	}
 	s, _, now := fixture(t)
 	token := strings.Repeat("b", 32)
-	receiver, err := NewReceiver(s, "site", "vm", "infra", token, func(context.Context, model.Alert) error {
+	zero, err := s.InitializePublication(Binding{"site", "vm", "infra"})
+	require.NoError(t, err)
+	receiver, err := Attach(s, zero, "true", token, func(context.Context, model.Alert) error {
 		t.Fatal("wait reached ordinary path")
 		return nil
 	})
 	require.NoError(t, err)
-	receiver.now = func() time.Time { return now }
+	receiver.receiver.now = func() time.Time { return now }
 	rules := []config.PersistenceRule{{ID: "1777bf37-9333-4d2b-96fc-731c346470b5", Name: "cpu", DurationSeconds: 60, Matchers: []config.ManagedInhibitionMatcher{{Label: "alertname", Operator: "=", Value: "cpu"}}}}
-	require.NoError(t, receiver.Publish(1, TypeSettings{Included: []string{"vmalert"}}, rules))
+	receipt, err := receiver.Apply(0, "1977bf37-9333-4d2b-96fc-731c346470b5", Selection{[]string{}, []string{"vmalert"}, rules})
+	require.NoError(t, err)
 	now = now.Add(time.Second)
 	sample := model.Alert{Labels: model.LabelSet{"type": "vmalert", "alertgroup": "infra", "alertname": "cpu", "instance": "a&b"}, StartsAt: now, EndsAt: now.Add(5 * time.Minute)}
 	send := func() {
@@ -71,6 +74,9 @@ func TestPairedDelivery(t *testing.T) {
 	sample.EndsAt = now
 	send()
 	restored := restart(t, s, now)
+	durable, err := restored.InspectPublication()
+	require.NoError(t, err)
+	require.Equal(t, receipt, durable)
 	require.Len(t, restored.deliveries(t), 2)
 	require.NoError(t, restored.deliver(t.Context(), accept))
 	require.Empty(t, restored.deliveries(t))

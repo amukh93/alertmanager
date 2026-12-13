@@ -137,13 +137,13 @@ func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 func (r *Receiver) receive(ctx context.Context, item sample, now time.Time) error {
 	source := Source{Type: "vmalert", VerifiedScrape: true}
 	a := item.vm
-	old, known := r.ordinary[item.key]
-	if known && (a.StartsAt.Before(old.start) || a.StartsAt.Equal(old.start) && old.cleared && a.EndsAt.After(now)) {
-		return nil
-	}
 	current := r.policy.Load()
 	if current == nil {
 		return ErrConflict
+	}
+	old, known := r.ordinary[item.key]
+	if known && (a.StartsAt.Before(old.start) || a.StartsAt.Equal(old.start) && old.cleared && a.EndsAt.After(now)) {
+		return nil
 	}
 	var p Policy
 	if current.enabled && a.StartsAt.After(current.since) && a.StartsAt.After(r.since) && (!known || a.StartsAt.After(old.start)) {
