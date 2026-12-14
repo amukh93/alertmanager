@@ -56,6 +56,16 @@ type sample struct {
 	vm    VMAlert
 }
 
+func waitValidity(end, now time.Time) error {
+	if end.After(now.Add(24 * time.Hour)) {
+		return ErrInvalid
+	}
+	if end.After(now) && end.Sub(now) < 30*time.Second {
+		return ErrStale
+	}
+	return nil
+}
+
 func (r *Receiver) bound(a model.Alert) bool {
 	return string(a.Labels["alertgroup"]) == r.group && a.Labels["type"] == "vmalert"
 }
@@ -93,11 +103,13 @@ func (r *Receiver) decodeBatch(body io.Reader, now time.Time, shared bool) ([]sa
 		if alert.Validate(&a) != nil || a.Labels["alertname"] == "" || a.StartsAt.Unix() <= 0 || a.StartsAt.After(now) || a.EndsAt.IsZero() {
 			return nil, ErrInvalid
 		}
-		if !bound && !shared || bound && a.EndsAt.After(now.Add(24*time.Hour)) {
+		if !shared && !bound {
 			return nil, ErrInvalid
 		}
-		if bound && a.EndsAt.After(now) && a.EndsAt.Sub(now) < 30*time.Second {
-			return nil, ErrStale
+		if !shared {
+			if err := waitValidity(a.EndsAt, now); err != nil {
+				return nil, err
+			}
 		}
 		labels := a.Labels
 		data, err := json.Marshal(labels)
@@ -163,6 +175,11 @@ func (r *Receiver) serve(w http.ResponseWriter, req *http.Request, shared bool) 
 			if (end.After(now) && !end.After(r.now())) || r.submit(req.Context(), item.alert) != nil {
 				status = http.StatusServiceUnavailable
 			}
+			continue
+		}
+		// One stale bound member cannot suppress an unrelated ordinary firing.
+		if shared && waitValidity(item.alert.EndsAt, now) != nil {
+			status = http.StatusServiceUnavailable
 			continue
 		}
 		if err := r.receive(req.Context(), item, now); err != nil {

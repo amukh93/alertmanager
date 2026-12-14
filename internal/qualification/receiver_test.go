@@ -459,6 +459,34 @@ func TestSharedNotifier(t *testing.T) {
 	require.Equal(t, 400, send(other, other))
 	require.Empty(t, sent)
 	require.Empty(t, s.rows(t))
+	for _, reverse := range []bool{false, true} {
+		short := item("infra", "vmalert")
+		short.Labels["instance"] = model.LabelValue(now.Format(time.RFC3339Nano))
+		other.EndsAt = now.Add(2 * time.Second)
+		short.EndsAt = now.Add(20 * time.Second)
+		batch := []model.Alert{short, other}
+		if reverse {
+			batch[0], batch[1] = batch[1], batch[0]
+		}
+		require.Equal(t, 503, send(batch...))
+		require.Len(t, sent, 1)
+		require.True(t, sent[0].EndsAt.After(now))
+		require.Empty(t, s.rows(t))
+		now = now.Add(21 * time.Second)
+		require.Equal(t, 200, send(batch...))
+		require.Len(t, sent, 2)
+		require.True(t, sent[1].EndsAt.Equal(other.EndsAt))
+
+		sent = nil
+	}
+	tooLong := item("infra", "vmalert")
+	tooLong.EndsAt = now.Add(25 * time.Hour)
+	other.EndsAt = now.Add(2 * time.Second)
+	require.Equal(t, 503, send(tooLong, other))
+	require.Len(t, sent, 1)
+	require.Empty(t, s.rows(t))
+	sent = nil
+	held = item("infra", "vmalert")
 	require.Equal(t, 200, send(other, held, missing, excluded))
 	require.Len(t, sent, 3)
 	require.Empty(t, sent[0].Annotations)
