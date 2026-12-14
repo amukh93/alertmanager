@@ -137,11 +137,15 @@ func TestEnrollmentCLI(t *testing.T) {
 		require.Equal(t, 1, exit.ExitCode())
 		require.Equal(t, want+"\n", string(out))
 	}
+	out, runErr := exec.CommandContext(t.Context(), binary, "--oscar.dynamic-qualification-address").CombinedOutput()
+	require.Error(t, runErr)
+	require.Equal(t, "dynamic qualification requires an enrolled runtime\n", string(out))
 	const refused = "qualification requires an explicit directory, single owner and no legacy persistence"
 	flag := "--oscar.qualification-dir=" + dir
 	run(refused, flag, "--oscar.persistence-key-file=legacy")
 	run(refused, "--oscar.qualification-dir=")
 	run(refused)
+	run("dynamic qualification requires an enrolled runtime", flag, "--oscar.dynamic-qualification-address")
 	run("", flag)
 	run("qualification initialization refused: verify the empty volume, disabled ceiling and baseline pin", flag)
 }
@@ -198,18 +202,22 @@ func TestEnrollmentOptions(t *testing.T) {
 	dir, data, pins := enrollmentFixture(t)
 	require.NoError(t, initializeWaits(dir, data, "false"))
 	opts := app.Options{DataDir: data}
-	require.Error(t, configureWaits(&opts, dir, "false"))
+	require.Error(t, configureWaits(&opts, dir, "false", false))
 	for name, value := range map[string]string{"address": "127.0.0.1:1234", "publisher.key": strings.Repeat("a", 32), "reader.key": strings.Repeat("b", 32), "token": strings.Repeat("c", 32), "tls.crt": "fixture", "tls.key": "fixture"} {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(value+"\n"), 0600))
 	}
-	require.Error(t, configureWaits(&opts, dir, "TRUE"))
+	require.Error(t, configureWaits(&opts, dir, "TRUE", false))
 	require.Nil(t, opts.Qualification)
-	require.NoError(t, configureWaits(&opts, dir, "true"))
+	require.Error(t, configureWaits(&opts, dir, "true", true))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "address"), []byte("dynamic-v1:9443"), 0600))
+	require.Error(t, configureWaits(&opts, dir, "true", false))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "address"), []byte("127.0.0.1:1234\n"), 0600))
+	require.NoError(t, configureWaits(&opts, dir, "true", false))
 	require.Equal(t, pins.Confirmed, opts.Qualification.Expected)
 	require.True(t, opts.Qualification.SharedNotifier)
 	require.Equal(t, "127.0.0.1:1234", opts.QualificationListener.Address)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "token"), []byte(strings.Repeat("x", 258)), 0600))
-	require.Error(t, configureWaits(&opts, dir, "false"))
+	require.Error(t, configureWaits(&opts, dir, "false", false))
 }
 
 func TestEnrollmentSharedPins(t *testing.T) {

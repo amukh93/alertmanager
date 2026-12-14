@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -49,6 +50,9 @@ func enrollmentFile(dir, name string, limit int64) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(file, limit+1))
 	if err != nil || int64(len(data)) != info.Size() {
 		return nil, q.ErrInvalid
+	}
+	if name == "address" {
+		return data, nil
 	}
 	return bytes.TrimSuffix(data, []byte("\n")), nil
 }
@@ -129,7 +133,7 @@ func startupReceipt(dir, data string) (q.Receipt, error) {
 	return q.SelectPin(path, pins.Confirmed, candidates)
 }
 
-func configureWaits(opts *app.Options, dir, ceiling string) error {
+func configureWaits(opts *app.Options, dir, ceiling string, dynamic bool) error {
 	if ceiling != "true" && ceiling != "false" {
 		return q.ErrInvalid
 	}
@@ -137,7 +141,11 @@ func configureWaits(opts *app.Options, dir, ceiling string) error {
 	if err != nil {
 		return err
 	}
-	address, err := enrollmentFile(dir, "address", 256)
+	raw, err := enrollmentFile(dir, "address", 256)
+	if err != nil {
+		return err
+	}
+	address, err := qualificationAddress(raw, dynamic, net.Interfaces, (*net.Interface).Addrs)
 	if err != nil {
 		return err
 	}
@@ -154,6 +162,6 @@ func configureWaits(opts *app.Options, dir, ceiling string) error {
 		}
 	}
 	opts.Qualification = &api.QualificationConfig{Path: filepath.Join(opts.DataDir, "qualification", "waits.db"), Limit: waitLimit, Expected: receipt, Ceiling: ceiling, SharedNotifier: true, Token: string(keys[0]), PublisherKey: keys[1], ReadKey: keys[2]}
-	opts.QualificationListener = &app.QualificationListener{Address: string(address), CertFile: filepath.Join(dir, "tls.crt"), KeyFile: filepath.Join(dir, "tls.key")}
+	opts.QualificationListener = &app.QualificationListener{Address: address, CertFile: filepath.Join(dir, "tls.crt"), KeyFile: filepath.Join(dir, "tls.key")}
 	return nil
 }

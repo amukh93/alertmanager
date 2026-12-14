@@ -52,6 +52,7 @@ func run() int {
 	var (
 		qualificationSet                  bool
 		qualificationDir                  = kingpin.Flag("oscar.qualification-dir", "Read-only private VMAlert enrollment directory.").IsSetByUser(&qualificationSet).String()
+		dynamicQualification              = kingpin.Flag("oscar.dynamic-qualification-address", "Bind the enrolled receiver to the sole private IPv4 of a single-interface container.").Bool()
 		initializeQualification           = kingpin.Flag("oscar.initialize-qualification", "Initialize an empty fenced wait volume and exit.").Bool()
 		configFile                        = kingpin.Flag("config.file", "Alertmanager configuration file name.").Default("alertmanager.yml").String()
 		dataDir                           = kingpin.Flag("storage.path", "Base path for data storage.").Default("data/").String()
@@ -136,6 +137,10 @@ func run() int {
 	kingpin.CommandLine.GetFlag("help").Short('h')
 	kingpin.Parse()
 	ceiling := os.Getenv("NATIVE_QUALIFICATION_ALLOWED")
+	if *dynamicQualification && (!qualificationSet || *initializeQualification) {
+		fmt.Fprintln(os.Stderr, "dynamic qualification requires an enrolled runtime")
+		return 1
+	}
 	if qualificationSet || *initializeQualification {
 		if *qualificationDir == "" || *clusterBindAddr != "" || *oscarPersistenceKeyFile != "" {
 			fmt.Fprintln(os.Stderr, "qualification requires an explicit directory, single owner and no legacy persistence")
@@ -351,8 +356,8 @@ func run() int {
 	}
 
 	if qualificationSet {
-		if err := configureWaits(&opts, *qualificationDir, ceiling); err != nil {
-			fmt.Fprintln(os.Stderr, "qualification startup refused: verify the retained volume, independent pins and private configuration")
+		if err := configureWaits(&opts, *qualificationDir, ceiling, *dynamicQualification); err != nil {
+			fmt.Fprintln(os.Stderr, "qualification startup refused: verify the retained volume, independent pins, private address and credentials")
 			return 1
 		}
 	}
