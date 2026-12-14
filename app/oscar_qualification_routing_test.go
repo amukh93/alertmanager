@@ -135,6 +135,7 @@ receivers:
 	for _, a := range held {
 		post(a)
 	}
+	readyAfter := time.Now().Add(3100 * time.Millisecond)
 	short := sample("short", "pulse")
 	post(short)
 	short.EndsAt = time.Now().UTC()
@@ -159,7 +160,7 @@ receivers:
 	require.Eventually(t, func() bool {
 		return len(find("inhibit", "target", "firing")) == 1 && len(find("join", "seed", "firing")) == 1
 	}, 5*time.Second, 20*time.Millisecond)
-	time.Sleep(max(0, time.Until(start.Add(3300*time.Millisecond))))
+	time.Sleep(max(0, time.Until(readyAfter)))
 	before := statuses()
 	for _, a := range append(held, short) {
 		require.NotContains(t, before, fp(a))
@@ -249,11 +250,13 @@ receivers:
 	}
 	require.Len(t, find("inhibit", "target", "firing"), 1)
 	reverseSource.EndsAt = time.Now().UTC()
+	reverseClear := time.Now()
 	public(reverseSource)
 	require.Eventually(t, func() bool { return len(find("reverse", "target", "firing")) == 1 }, 4*time.Second, 20*time.Millisecond)
 	current := statuses()
 	require.Contains(t, current, fp(held[4]))
 	require.Empty(t, current[fp(held[4])].InhibitedBy)
+	silenceDelete := time.Now()
 	request("DELETE", "silence/"+silence.SilenceID, nil)
 	require.Eventually(t, func() bool {
 		return len(find("held", "silent", "firing")) == 1 && len(find("ordinary", "silent", "firing")) == 1
@@ -262,5 +265,29 @@ receivers:
 	for _, a := range []model.Alert{muted, held[1]} {
 		require.Contains(t, current, fp(a))
 		require.Empty(t, current[fp(a)].SilencedBy)
+	}
+
+	// Continue checking the entire capture after both suppression transitions.
+	time.Sleep(650 * time.Millisecond)
+	require.Len(t, find("join", "member", "firing"), 1)
+	require.Len(t, find("inhibit", "target", "firing"), 1)
+	for _, cluster := range []string{"held", "ordinary"} {
+		require.Len(t, find(cluster, "silent", "firing"), 1)
+		require.Len(t, find(cluster, "parent", "firing"), 1)
+		require.Len(t, find(cluster, "parent", "resolved"), 1)
+		require.True(t, find(cluster, "parent", "firing")[0].at.Before(find(cluster, "parent", "resolved")[0].at))
+	}
+	require.Len(t, find("reverse", "target", "firing"), 1)
+	for _, p := range snapshot() {
+		for _, a := range p.Alerts {
+			switch a.Fingerprint {
+			case fp(short), fp(late), fp(controlTarget):
+				t.Fatalf("unexpected delivery for %s", a.Fingerprint)
+			case fp(held[4]):
+				require.False(t, p.at.Before(reverseClear))
+			case fp(held[1]), fp(muted):
+				require.False(t, p.at.Before(silenceDelete))
+			}
+		}
 	}
 }
