@@ -289,6 +289,13 @@ func TestAppQualificationRun(t *testing.T) {
 
 func checkPublication(t *testing.T, a *App, handler http.Handler, c *api.QualificationConfig) {
 	t.Helper()
+	private := httptest.NewTLSServer(handler)
+	defer private.Close()
+	checkPublicationURL(t, a, private.Client(), private.URL, c)
+}
+
+func checkPublicationURL(t *testing.T, a *App, client *http.Client, privateURL string, c *api.QualificationConfig) {
+	t.Helper()
 	const path = "/api/v2/internal/whole-publication"
 	const header = "X-Oscar-Publication"
 	raw, err := json.Marshal(struct {
@@ -304,20 +311,18 @@ func checkPublication(t *testing.T, a *App, handler http.Handler, c *api.Qualifi
 		mac.Write(data)
 		return hex.EncodeToString(mac.Sum(nil))
 	}
-	private := httptest.NewTLSServer(handler)
-	defer private.Close()
 	prefix := fmt.Sprintf("%d.%s", time.Now().Unix(), strings.ReplaceAll(uuid.NewString(), "-", ""))
 	proof := prefix + "." + sign("request", prefix, raw)
-	for _, url := range []string{private.URL, "http://" + a.Addr()} {
+	for _, url := range []string{privateURL, "http://" + a.Addr()} {
 		req, err := http.NewRequest("POST", url+path, bytes.NewReader(raw))
 		require.NoError(t, err)
 		req.Header.Set(header, proof)
-		res, err := private.Client().Do(req)
+		res, err := client.Do(req)
 		require.NoError(t, err)
 		body, err := io.ReadAll(res.Body)
 		res.Body.Close()
 		require.NoError(t, err)
-		if url != private.URL {
+		if url != privateURL {
 			require.Equal(t, 404, res.StatusCode)
 			require.Empty(t, res.Header.Get(header))
 			continue

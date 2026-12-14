@@ -54,6 +54,9 @@ func (a *App) start(parent context.Context) error {
 
 	if a.opts.Qualification != nil {
 		if err := a.qualification.start(parent, a.opts.Qualification); err != nil {
+			if l := a.qualification.listener; l != nil {
+				_ = l.Close()
+			}
 			a.startErr = fmt.Errorf("start native qualification: %w", err)
 			return a.startErr
 		}
@@ -70,7 +73,11 @@ func (a *App) start(parent context.Context) error {
 	go a.reloadRouter()
 
 	go func() {
-		errCh := make(chan error, len(a.listeners))
+		errCh := make(chan error, len(a.servers))
+		if private := a.qualification.listener; private != nil {
+			server := a.servers[len(a.listeners)]
+			go func() { errCh <- server.ServeTLS(private, "", "") }()
+		}
 		for idx, listener := range a.listeners {
 			server := a.servers[idx]
 			go func() {
@@ -78,7 +85,7 @@ func (a *App) start(parent context.Context) error {
 			}()
 		}
 		reported := false
-		for range a.listeners {
+		for range a.servers {
 			if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
 				a.logger.Error("Listen error", "err", err)
 				if !reported {

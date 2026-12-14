@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"sync/atomic"
 
@@ -20,6 +21,7 @@ type QualificationHandlers struct {
 }
 
 type qualificationHost struct {
+	listener net.Listener
 	api      *api.API
 	runtime  *api.QualificationRuntime
 	cancel   context.CancelFunc
@@ -38,6 +40,9 @@ func (a *App) QualificationHandlers() (QualificationHandlers, bool) {
 
 func (o *Options) prepareQualification() error {
 	if o.Qualification == nil {
+		if o.QualificationListener != nil {
+			return errors.New("private listener requires qualification")
+		}
 		return nil
 	}
 	if o.ClusterBindAddr != "" || len(o.PersistenceKey) > 0 {

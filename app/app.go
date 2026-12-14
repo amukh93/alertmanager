@@ -619,7 +619,7 @@ func (a *App) setup(dial api.ActionDialer) error {
 		a.servers = append(a.servers, newServer())
 	}
 
-	return nil
+	return a.setupQualificationListener(opts.QualificationListener)
 }
 
 func amInstanceID() string {
