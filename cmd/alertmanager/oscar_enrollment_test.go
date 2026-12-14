@@ -1,0 +1,165 @@
+// Copyright The Prometheus Authors
+// Licensed under the Apache License, Version 2.0.
+
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/prometheus/common/model"
+	"github.com/stretchr/testify/require"
+
+	"github.com/prometheus/alertmanager/app"
+	"github.com/prometheus/alertmanager/config"
+	q "github.com/prometheus/alertmanager/internal/qualification"
+)
+
+func enrollmentFixture(t *testing.T) (string, string, startupPins) {
+	t.Helper()
+	root := t.TempDir()
+	dir, data := filepath.Join(root, "config"), filepath.Join(root, "data")
+	require.NoError(t, os.Mkdir(dir, 0700))
+	require.NoError(t, os.MkdirAll(filepath.Join(data, "qualification"), 0700))
+	pins := startupPins{Confirmed: q.Receipt{Binding: q.Binding{Scope: "site", Producer: "vm", Group: "infra"}, Digest: "337da9d3805093dccf1534ae8d444642b008e1ded15ea618e6549b8e6cba8254"}}
+	writePins(t, dir, pins)
+	return dir, data, pins
+}
+
+func writePins(t *testing.T, dir string, pins startupPins) {
+	t.Helper()
+	raw, err := json.Marshal(pins)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "expected.json"), raw, 0600))
+}
+
+func TestEnrollmentRecovery(t *testing.T) {
+	dir, data, pins := enrollmentFixture(t)
+	db := filepath.Join(data, "qualification", "waits.db")
+	require.Error(t, initializeWaits(dir, data, "true"))
+	require.NoFileExists(t, db)
+	require.NoError(t, initializeWaits(dir, data, "false"))
+	require.Error(t, initializeWaits(dir, data, "false"))
+	current := pins.Confirmed
+	next := current
+	next.Revision++
+	next.RequestID = uuid.NewString()
+	selection := q.Selection{Included: []string{"vmalert"}, Excluded: []string{"smtp"}, Rules: []config.PersistenceRule{}}
+	raw, err := json.Marshal(selection)
+	require.NoError(t, err)
+	next.Digest = fmt.Sprintf("%x", sha256.Sum256(raw))
+	pins.Pending = &next
+	writePins(t, dir, pins)
+	got, err := startupReceipt(dir, data)
+	require.NoError(t, err)
+	require.Equal(t, current, got)
+	store, err := q.OpenPinned(db, 100, current)
+	require.NoError(t, err)
+	defer func() { _ = store.Close() }()
+	receiver, err := q.Attach(store, current, "true", strings.Repeat("x", 32), func(context.Context, model.Alert) error { return nil })
+	require.NoError(t, err)
+	committed, err := receiver.Apply(0, next.RequestID, selection)
+	require.NoError(t, err)
+	require.Equal(t, next, committed)
+	require.NoError(t, store.Close())
+	got, err = startupReceipt(dir, data)
+	require.NoError(t, err)
+	require.Equal(t, next, got)
+	for _, change := range []func(*q.Receipt){
+		func(r *q.Receipt) { r.Digest = current.Digest },
+		func(r *q.Receipt) { r.Group = "other" },
+		func(r *q.Receipt) { r.RequestID = "invalid" },
+		func(r *q.Receipt) { r.Revision++ },
+		func(r *q.Receipt) { r.RequestID = uuid.NewString() },
+	} {
+		bad := next
+		change(&bad)
+		writePins(t, dir, startupPins{current, &bad})
+		_, err = startupReceipt(dir, data)
+		require.Error(t, err)
+	}
+	pins.Pending = nil
+	writePins(t, dir, pins)
+	_, err = startupReceipt(dir, data)
+	require.Error(t, err)
+	pins.Confirmed = next
+	writePins(t, dir, pins)
+	got, err = startupReceipt(dir, data)
+	require.NoError(t, err)
+	require.Equal(t, next, got)
+}
+
+func TestEnrollmentCLI(t *testing.T) {
+	dir, data, _ := enrollmentFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	run := func(args ...string) bool {
+		cmd := exec.CommandContext(ctx, "go", append([]string{"run", ".", "--storage.path=" + data, "--cluster.listen-address="}, args...)...)
+		cmd.Env = append(os.Environ(), "NATIVE_QUALIFICATION_ALLOWED=false")
+		return cmd.Run() == nil
+	}
+	require.False(t, run("--oscar.initialize-qualification", "--oscar.qualification-dir="+dir, "--oscar.persistence-key-file=legacy"))
+	require.False(t, run("--oscar.initialize-qualification", "--oscar.qualification-dir="))
+	require.True(t, run("--oscar.initialize-qualification", "--oscar.qualification-dir="+dir))
+	require.False(t, run("--oscar.initialize-qualification", "--oscar.qualification-dir="+dir))
+	require.False(t, run("--oscar.initialize-qualification"))
+	require.NoError(t, ctx.Err())
+}
+
+func TestEnrollmentRefusals(t *testing.T) {
+	dir, data, pins := enrollmentFixture(t)
+	db := filepath.Join(data, "qualification", "waits.db")
+	_, err := startupReceipt(dir, data)
+	require.Error(t, err)
+	require.NoFileExists(t, db)
+	path := filepath.Join(dir, "expected.json")
+	for _, raw := range []string{"{", strings.Repeat(" ", 49<<10), `{"Unknown":1}`} {
+		require.NoError(t, os.WriteFile(path, []byte(raw), 0600))
+		require.Error(t, initializeWaits(dir, data, "false"))
+		require.NoFileExists(t, db)
+	}
+	wrong := pins
+	wrong.Confirmed.Digest = strings.Repeat("a", 64)
+	writePins(t, dir, wrong)
+	require.Error(t, initializeWaits(dir, data, "false"))
+	writePins(t, dir, pins)
+	require.NoError(t, os.Rename(path, path+".bak"))
+	require.NoError(t, os.Symlink(path+".bak", path))
+	require.Error(t, initializeWaits(dir, data, "false"))
+	require.NoError(t, os.Remove(path))
+	writePins(t, dir, pins)
+	require.NoError(t, os.WriteFile(db, nil, 0600))
+	require.Error(t, initializeWaits(dir, data, "false"))
+	_, err = startupReceipt(dir, data)
+	require.Error(t, err)
+	info, err := os.Stat(db)
+	require.NoError(t, err)
+	require.Zero(t, info.Size())
+}
+
+func TestEnrollmentOptions(t *testing.T) {
+	dir, data, pins := enrollmentFixture(t)
+	require.NoError(t, initializeWaits(dir, data, "false"))
+	opts := app.Options{DataDir: data}
+	require.Error(t, configureWaits(&opts, dir, "false"))
+	for name, value := range map[string]string{"address": "127.0.0.1:1234", "publisher.key": strings.Repeat("a", 32), "reader.key": strings.Repeat("b", 32), "token": strings.Repeat("c", 32), "tls.crt": "fixture", "tls.key": "fixture"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(value+"\n"), 0600))
+	}
+	require.Error(t, configureWaits(&opts, dir, "TRUE"))
+	require.Nil(t, opts.Qualification)
+	require.NoError(t, configureWaits(&opts, dir, "true"))
+	require.Equal(t, pins.Confirmed, opts.Qualification.Expected)
+	require.True(t, opts.Qualification.SharedNotifier)
+	require.Equal(t, "127.0.0.1:1234", opts.QualificationListener.Address)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "token"), []byte(strings.Repeat("x", 258)), 0600))
+	require.Error(t, configureWaits(&opts, dir, "false"))
+}

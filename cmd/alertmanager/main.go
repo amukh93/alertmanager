@@ -50,6 +50,9 @@ func run() int {
 	}
 
 	var (
+		qualificationSet                  bool
+		qualificationDir                  = kingpin.Flag("oscar.qualification-dir", "Read-only private VMAlert enrollment directory.").IsSetByUser(&qualificationSet).String()
+		initializeQualification           = kingpin.Flag("oscar.initialize-qualification", "Initialize an empty fenced wait volume and exit.").Bool()
 		configFile                        = kingpin.Flag("config.file", "Alertmanager configuration file name.").Default("alertmanager.yml").String()
 		dataDir                           = kingpin.Flag("storage.path", "Base path for data storage.").Default("data/").String()
 		oscarInhibitionObservations       = kingpin.Flag("oscar.inhibition-observations", "Enable best-effort bounded native inhibition observations.").Bool()
@@ -132,6 +135,20 @@ func run() int {
 	kingpin.Version(version.Print("alertmanager"))
 	kingpin.CommandLine.GetFlag("help").Short('h')
 	kingpin.Parse()
+	ceiling := os.Getenv("NATIVE_QUALIFICATION_ALLOWED")
+	if qualificationSet || *initializeQualification {
+		if *qualificationDir == "" || *clusterBindAddr != "" || *oscarPersistenceKeyFile != "" {
+			fmt.Fprintln(os.Stderr, "qualification requires an explicit directory, single owner and no legacy persistence")
+			return 1
+		}
+		if *initializeQualification {
+			if err := initializeWaits(*qualificationDir, *dataDir, ceiling); err != nil {
+				fmt.Fprintln(os.Stderr, "qualification initialization refused: verify the empty volume, disabled ceiling and baseline pin")
+				return 1
+			}
+			return 0
+		}
+	}
 	// An old OSCAR compose omits the key flag. Keep alert ingestion running,
 	// while an explicitly empty key makes all silence mutations fail closed.
 	oscarSilenceKey := []byte{}
@@ -333,6 +350,12 @@ func run() int {
 		Reload:     reload,
 	}
 
+	if qualificationSet {
+		if err := configureWaits(&opts, *qualificationDir, ceiling); err != nil {
+			fmt.Fprintln(os.Stderr, "qualification startup refused: verify the retained volume, independent pins and private configuration")
+			return 1
+		}
+	}
 	if err := app.Run(ctx, opts); err != nil {
 		logger.Error("alertmanager exited with error", "err", err)
 		return 1
