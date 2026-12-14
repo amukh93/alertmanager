@@ -147,7 +147,7 @@ func TestEnrollmentCLI(t *testing.T) {
 	run(refused)
 	run("dynamic qualification requires an enrolled runtime", flag, "--oscar.dynamic-qualification-address")
 	run("", flag)
-	run("qualification initialization refused: verify the empty volume, disabled ceiling and baseline pin", flag)
+	run("qualification initialization refused: preserve storage and verify enrollment settings", flag)
 }
 
 func TestEnrollmentAncestor(t *testing.T) {
@@ -246,4 +246,16 @@ func TestEnrollmentSharedPins(t *testing.T) {
 		_, err = startupReceipt(dir, data)
 		require.NoError(t, err)
 	}
+}
+
+// A live directory may be writable even though its parent cannot hold staging.
+func TestEnrollmentReadOnlyRoot(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	dir, data, _ := enrollmentFixture(t)
+	require.NoError(t, os.Chmod(data, 0500))
+	defer os.Chmod(data, 0700)
+	require.Error(t, initializeWaits(dir, data, "false"))
+	require.NoFileExists(t, filepath.Join(data, "qualification", "waits.db"))
 }

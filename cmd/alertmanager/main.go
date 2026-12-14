@@ -148,8 +148,7 @@ func run() int {
 		}
 		if *initializeQualification {
 			if err := initializeWaits(*qualificationDir, *dataDir, ceiling); err != nil {
-				fmt.Fprintln(os.Stderr, "qualification initialization refused: verify the empty volume, disabled ceiling and baseline pin")
-				return 1
+				return initializationFailure(os.Stderr, err)
 			}
 			return 0
 		}

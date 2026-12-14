@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -90,7 +91,32 @@ func readPins(dir, data string) (startupPins, error) {
 	return pins, nil
 }
 
+var errWaitsPublished = errors.New("wait database published but finalization failed")
+
+func initializationFailure(w io.Writer, err error) int {
+	if errors.Is(err, errWaitsPublished) {
+		fmt.Fprintln(w, "qualification database published but finalization failed: keep services stopped and verify retained state")
+		return 3
+	}
+	fmt.Fprintln(w, "qualification initialization refused: preserve storage and verify enrollment settings")
+	return 1
+}
+
 func initializeWaits(dir, data, ceiling string) error {
+	return stageWaits(dir, data, ceiling, renameExclusive, syncWaitPath)
+}
+
+func syncWaitPath(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	return errors.Join(f.Sync(), f.Close())
+}
+
+// The offline installer owns both directories until it records completion.
+// Never adopt or delete scratch left by an earlier process.
+func stageWaits(dir, data, ceiling string, publish func(string, string) error, syncPath func(string) error) (result error) {
 	pins, err := readPins(dir, data)
 	if err != nil || ceiling != "false" || pins.Confirmed.Revision != 0 || pins.Pending != nil {
 		return q.ErrInvalid
@@ -100,20 +126,49 @@ func initializeWaits(dir, data, ceiling string) error {
 	if err != nil || len(entries) != 0 {
 		return q.ErrConflict
 	}
-	parent, err := os.Open(path)
+
+	if !sameWaitDevice(data, path) {
+		return q.ErrInvalid
+	}
+	scratch, err := os.MkdirTemp(data, ".oscar-qualification-init-")
 	if err != nil {
 		return err
 	}
-	defer parent.Close()
-	store, err := q.Open(filepath.Join(path, "waits.db"), true, waitLimit)
+	staged := filepath.Join(scratch, "waits.db")
+	published := false
+	defer func() {
+		if !published {
+			if e := os.Remove(staged); e != nil && !os.IsNotExist(e) {
+				result = errors.Join(result, e)
+			}
+		}
+		result = errors.Join(result, os.Remove(scratch), syncPath(data))
+		if published && result != nil {
+			result = errors.Join(errWaitsPublished, result)
+		}
+	}()
+	store, err := q.Open(staged, true, waitLimit)
 	if err != nil {
-		return errors.Join(err, parent.Sync())
+		return err
 	}
 	receipt, err := store.InitializePublication(pins.Confirmed.Binding)
 	if receipt != pins.Confirmed {
 		err = errors.Join(err, q.ErrConflict)
 	}
-	return errors.Join(err, store.Close(), parent.Sync())
+	if err = errors.Join(err, store.Close()); err != nil {
+		return err
+	}
+	if err = syncPath(staged); err != nil {
+		return err
+	}
+	if _, err = q.SelectPin(staged, pins.Confirmed, nil); err != nil {
+		return err
+	}
+	if err = publish(staged, filepath.Join(path, "waits.db")); err != nil {
+		return err
+	}
+	published = true
+	return errors.Join(syncPath(path), syncPath(scratch))
 }
 
 func startupReceipt(dir, data string) (q.Receipt, error) {
