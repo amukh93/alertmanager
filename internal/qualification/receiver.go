@@ -45,7 +45,10 @@ type Receiver struct {
 
 // leasePin keeps a released occurrence on ordinary intake even if unrelated
 // traffic rotates the short-lived deduplication cache. Never store payloads.
-type leasePin struct{ start, end time.Time }
+type leasePin struct {
+	start, end  time.Time
+	clearFailed bool
+}
 
 type ordinaryStart struct {
 	start   time.Time
@@ -162,7 +165,7 @@ func (r *Receiver) receive(ctx context.Context, item sample, now time.Time) erro
 	// supply an end time no more than 24 hours ahead.
 	if !now.Before(r.nextSweep) {
 		for k, v := range r.pins {
-			if !v.end.After(now) {
+			if !v.clearFailed && !v.end.After(now) {
 				// A late renewal or clear still belongs to ordinary intake.
 				// Advance only through the retired source start, never to
 				// wall time or the end of the sender lease. Existing waits
@@ -181,10 +184,17 @@ func (r *Receiver) receive(ctx context.Context, item sample, now time.Time) erro
 	}
 	if pinned && pin.start.Equal(a.StartsAt) {
 		if a.EndsAt.After(pin.end) {
-			r.pins[item.key] = leasePin{a.StartsAt, a.EndsAt}
+			r.pins[item.key] = leasePin{start: a.StartsAt, end: a.EndsAt}
 		}
 		err := r.submit(ctx, item.alert)
-		if err == nil && !a.EndsAt.After(now) {
+		if !a.EndsAt.After(now) {
+			if err != nil {
+				// Keep this source start eligible for a retry even if the
+				// original lease expires while a newer wait is pending.
+				pin.clearFailed = true
+				r.pins[item.key] = pin
+				return err
+			}
 			delete(r.pins, item.key)
 			r.remember(item.key, ordinaryStart{a.StartsAt, true})
 		}
@@ -218,7 +228,7 @@ func (r *Receiver) receive(ctx context.Context, item sample, now time.Time) erro
 	case Immediate:
 		if transferring {
 			delete(r.ordinary, item.key)
-			r.pins[item.key] = leasePin{a.StartsAt, a.EndsAt}
+			r.pins[item.key] = leasePin{start: a.StartsAt, end: a.EndsAt}
 		} else {
 			r.remember(item.key, ordinaryStart{a.StartsAt, !a.EndsAt.After(now)})
 		}

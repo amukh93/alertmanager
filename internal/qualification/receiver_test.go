@@ -132,7 +132,11 @@ func TestReceiver(t *testing.T) {
 	next := sample("c")
 	require.Equal(t, 200, post(token, next))
 	require.Len(t, db.rows(t), 1)
+	// Retry the failed clear after the original lease sweep, with a
+	// newer occurrence still waiting under the same labels.
+	now = now.Add(7 * time.Minute)
 	require.Equal(t, 200, post(token, c))
+	require.Len(t, sent, 4)
 	require.Equal(t, c, sent[3])
 	require.Len(t, db.rows(t), 1)
 	require.Empty(t, db.deliveries(t))
