@@ -8,9 +8,9 @@ are reconciled. Never mount a shared writable volume across owners.
 
 Fence all writers. Provision separate trusted mounts with absolute, clean paths.
 Use a read-only configuration directory and an empty data/qualification directory,
-both mode 0700, owned by the process account. The data root must prohibit group
+both mode 0700, owned by the process account. Provision the image’s /data root without its default group-write bit before enrollment. The data root must prohibit group
 and other writes. Keep mounts and files stable during startup. Use regular files,
-no symlinks. Mount the dedicated pins directory (0700) read-only here and writable only for the fenced publisher. Never share the credential directory with the publisher. Provide pins/expected.json from the independent publisher. Example for
+no symlinks. Mount the dedicated pins directory (0700 with 0600 records for a single UID, or 0750 with 0640 records for a shared group) read-only here and writable only for the fenced publisher. Never share the credential directory with the publisher. Provide pins/expected.json from the independent publisher. Example for
 an empty site/vm/infra binding, using compact Go JSON with optional final LF
 
 ```json

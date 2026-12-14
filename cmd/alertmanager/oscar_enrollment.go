@@ -40,6 +40,12 @@ func enrollmentFile(dir, name string, limit int64) ([]byte, error) {
 	if err != nil || !info.Mode().IsRegular() || info.Size() > limit || info.Size() == 0 {
 		return nil, q.ErrInvalid
 	}
+	if name == "expected.json" {
+		parent, err := os.Lstat(dir)
+		if err != nil || !parent.IsDir() || !((parent.Mode().Perm() == 0700 && info.Mode().Perm() == 0600) || (parent.Mode().Perm() == 0750 && info.Mode().Perm() == 0640)) {
+			return nil, q.ErrInvalid
+		}
+	}
 	data, err := io.ReadAll(io.LimitReader(file, limit+1))
 	if err != nil || int64(len(data)) != info.Size() {
 		return nil, q.ErrInvalid
@@ -54,7 +60,7 @@ func readPins(dir, data string) (startupPins, error) {
 	}
 	for _, path := range []string{dir, filepath.Join(dir, "pins"), data, filepath.Join(data, "qualification")} {
 		info, err := os.Lstat(path)
-		if err != nil || !info.IsDir() || info.Mode().Perm()&0022 != 0 || (path != data && info.Mode().Perm()&0077 != 0) {
+		if err != nil || !info.IsDir() || info.Mode().Perm()&0022 != 0 || (path != data && path != filepath.Join(dir, "pins") && info.Mode().Perm()&0077 != 0) {
 			return pins, q.ErrInvalid
 		}
 	}

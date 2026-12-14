@@ -211,3 +211,26 @@ func TestEnrollmentOptions(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "token"), []byte(strings.Repeat("x", 258)), 0600))
 	require.Error(t, configureWaits(&opts, dir, "false"))
 }
+
+func TestEnrollmentSharedPins(t *testing.T) {
+	dir, data, _ := enrollmentFixture(t)
+	pins := filepath.Join(dir, "pins")
+	path := filepath.Join(pins, "expected.json")
+	require.NoError(t, os.Chmod(pins, 0750))
+	require.NoError(t, os.Chmod(path, 0640))
+	require.NoError(t, initializeWaits(dir, data, "false"))
+	_, err := startupReceipt(dir, data)
+	require.NoError(t, err)
+	for _, mode := range []os.FileMode{0600, 0644, 0660} {
+		require.NoError(t, os.Chmod(path, mode))
+		_, err = startupReceipt(dir, data)
+		require.Error(t, err)
+	}
+	require.NoError(t, os.Chmod(path, 0640))
+	for _, bad := range []string{dir, pins, filepath.Join(data, "qualification")} {
+		require.NoError(t, os.Chmod(bad, 0770))
+		_, err = startupReceipt(dir, data)
+		require.Error(t, err)
+		require.NoError(t, os.Chmod(bad, 0700))
+	}
+}
