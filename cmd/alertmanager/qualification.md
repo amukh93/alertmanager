@@ -10,7 +10,7 @@ Fence all writers. Provision separate trusted mounts with absolute, clean paths.
 Use a read-only configuration directory and an empty data/qualification directory,
 both mode 0700, owned by the process account. The data root must prohibit group
 and other writes. Keep mounts and files stable during startup. Use regular files,
-no symlinks. Provide expected.json from the independent publisher. Example for
+no symlinks. Mount the dedicated pins directory (0700) read-only here and writable only for the fenced publisher. Never share the credential directory with the publisher. Provide pins/expected.json from the independent publisher. Example for
 an empty site/vm/infra binding, using compact Go JSON with optional final LF
 
 ```json
@@ -40,12 +40,15 @@ private listener. Set NATIVE_QUALIFICATION_ALLOWED explicitly to false or true.
 Leave it false until the publisher, source routing and operational checks are ready.
 The provisional limit is 65,536 entries. Capacity needs load qualification.
 
-Before each edit, the publisher must durably replace expected.json atomically
+Before each edit, the publisher must durably replace pins/expected.json atomically
 with the last confirmed receipt and the exact proposed next receipt in Pending.
 Use the same binding, next revision, fresh canonical UUID and expected content
 digest. Serialize edits. After authenticated confirmation, atomically promote
 the new receipt to Confirmed and clear Pending. On a lost reply, retain both
-until reconciled. Startup accepts either exact record and refuses all others.
+until reconciled. An authorized replacement appends to Alternatives after Pending, preserving
+each earlier candidate. Omit Alternatives when empty. At most eight distinct
+attempts may compete for the next revision. Startup accepts only the confirmed
+receipt or an exact recorded candidate.
 A mismatch can block the whole process. Never copy the database receipt into
-the external record to bypass the check. Automated pin distribution and live
+the external record to bypass the check. Shared mount provisioning and live
 source cutover are separate prerequisites.

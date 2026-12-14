@@ -20,14 +20,15 @@ import (
 const waitLimit = 65536
 
 type startupPins struct {
-	Confirmed q.Receipt
-	Pending   *q.Receipt
+	Confirmed    q.Receipt
+	Pending      *q.Receipt
+	Alternatives []q.Receipt `json:",omitempty"`
 }
 
 func enrollmentFile(dir, name string, limit int64) ([]byte, error) {
 	path := filepath.Join(dir, name)
 	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > limit || info.Size() == 0 {
+	if err != nil || !info.Mode().IsRegular() {
 		return nil, q.ErrInvalid
 	}
 	file, err := os.Open(path)
@@ -35,6 +36,10 @@ func enrollmentFile(dir, name string, limit int64) ([]byte, error) {
 		return nil, err
 	}
 	defer file.Close()
+	info, err = file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > limit || info.Size() == 0 {
+		return nil, q.ErrInvalid
+	}
 	data, err := io.ReadAll(io.LimitReader(file, limit+1))
 	if err != nil || int64(len(data)) != info.Size() {
 		return nil, q.ErrInvalid
@@ -47,7 +52,7 @@ func readPins(dir, data string) (startupPins, error) {
 	if !filepath.IsAbs(dir) || !filepath.IsAbs(data) || filepath.Clean(dir) != dir || filepath.Clean(data) != data || dir == "/" || data == "/" {
 		return pins, q.ErrInvalid
 	}
-	for _, path := range []string{dir, data, filepath.Join(data, "qualification")} {
+	for _, path := range []string{dir, filepath.Join(dir, "pins"), data, filepath.Join(data, "qualification")} {
 		info, err := os.Lstat(path)
 		if err != nil || !info.IsDir() || info.Mode().Perm()&0022 != 0 || (path != data && info.Mode().Perm()&0077 != 0) {
 			return pins, q.ErrInvalid
@@ -64,12 +69,12 @@ func readPins(dir, data string) (startupPins, error) {
 	if cfg != dir || storage != data || cfg == storage || strings.HasPrefix(cfg, storage+"/") || strings.HasPrefix(storage, cfg+"/") {
 		return pins, q.ErrInvalid
 	}
-	raw, err := enrollmentFile(dir, "expected.json", 48<<10)
+	raw, err := enrollmentFile(filepath.Join(dir, "pins"), "expected.json", 192<<10)
 	if err != nil || json.Unmarshal(raw, &pins) != nil {
 		return pins, q.ErrInvalid
 	}
 	canonical, err := json.Marshal(pins)
-	if err != nil || !bytes.Equal(canonical, raw) || q.ValidatePin(pins.Confirmed) != nil {
+	if err != nil || !bytes.Equal(canonical, raw) || q.ValidatePin(pins.Confirmed) != nil || (pins.Pending == nil && len(pins.Alternatives) > 0) {
 		return pins, q.ErrInvalid
 	}
 	return pins, nil
@@ -111,7 +116,11 @@ func startupReceipt(dir, data string) (q.Receipt, error) {
 	if err != nil || !st.Mode().IsRegular() || st.Size() == 0 || st.Mode().Perm()&0077 != 0 {
 		return q.Receipt{}, q.ErrInvalid
 	}
-	return q.SelectPin(path, pins.Confirmed, pins.Pending)
+	var candidates []q.Receipt
+	if pins.Pending != nil {
+		candidates = append([]q.Receipt{*pins.Pending}, pins.Alternatives...)
+	}
+	return q.SelectPin(path, pins.Confirmed, candidates)
 }
 
 func configureWaits(opts *app.Options, dir, ceiling string) error {

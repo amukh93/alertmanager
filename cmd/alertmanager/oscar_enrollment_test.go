@@ -29,7 +29,7 @@ func enrollmentFixture(t *testing.T) (string, string, startupPins) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
 	dir, data := filepath.Join(root, "config"), filepath.Join(root, "data")
-	require.NoError(t, os.Mkdir(dir, 0700))
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "pins"), 0700))
 	require.NoError(t, os.MkdirAll(filepath.Join(data, "qualification"), 0700))
 	pins := startupPins{Confirmed: q.Receipt{Binding: q.Binding{Scope: "site", Producer: "vm", Group: "infra"}, Digest: "337da9d3805093dccf1534ae8d444642b008e1ded15ea618e6549b8e6cba8254"}}
 	writePins(t, dir, pins)
@@ -40,7 +40,7 @@ func writePins(t *testing.T, dir string, pins startupPins) {
 	t.Helper()
 	raw, err := json.Marshal(pins)
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "expected.json"), raw, 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "pins", "expected.json"), raw, 0600))
 }
 
 func TestEnrollmentRecovery(t *testing.T) {
@@ -75,6 +75,21 @@ func TestEnrollmentRecovery(t *testing.T) {
 	got, err = startupReceipt(dir, data)
 	require.NoError(t, err)
 	require.Equal(t, next, got)
+	other := next
+	other.RequestID = uuid.NewString()
+	writePins(t, dir, startupPins{Confirmed: current, Pending: &other, Alternatives: []q.Receipt{next}})
+	got, err = startupReceipt(dir, data)
+	require.NoError(t, err)
+	require.Equal(t, next, got)
+	for _, bad := range []startupPins{
+		{Confirmed: current, Alternatives: []q.Receipt{next}},
+		{Confirmed: current, Pending: &next, Alternatives: []q.Receipt{next}},
+		{Confirmed: current, Pending: &next, Alternatives: make([]q.Receipt, 8)},
+	} {
+		writePins(t, dir, bad)
+		_, err = startupReceipt(dir, data)
+		require.Error(t, err)
+	}
 	for _, change := range []func(*q.Receipt){
 		func(r *q.Receipt) { r.Digest = current.Digest },
 		func(r *q.Receipt) { r.Group = "other" },
@@ -84,7 +99,7 @@ func TestEnrollmentRecovery(t *testing.T) {
 	} {
 		bad := next
 		change(&bad)
-		writePins(t, dir, startupPins{current, &bad})
+		writePins(t, dir, startupPins{Confirmed: current, Pending: &bad})
 		_, err = startupReceipt(dir, data)
 		require.Error(t, err)
 	}
@@ -152,8 +167,8 @@ func TestEnrollmentRefusals(t *testing.T) {
 	_, err := startupReceipt(dir, data)
 	require.Error(t, err)
 	require.NoFileExists(t, db)
-	path := filepath.Join(dir, "expected.json")
-	for _, raw := range []string{"{", strings.Repeat(" ", 49<<10), `{"Unknown":1}`} {
+	path := filepath.Join(dir, "pins", "expected.json")
+	for _, raw := range []string{"{", strings.Repeat(" ", 193<<10), `{"Unknown":1}`} {
 		require.NoError(t, os.WriteFile(path, []byte(raw), 0600))
 		require.Error(t, initializeWaits(dir, data, "false"))
 		require.NoFileExists(t, db)

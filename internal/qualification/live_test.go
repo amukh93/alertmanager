@@ -43,12 +43,28 @@ func TestLivePaired(t *testing.T) {
 	if python == "" || script == "" {
 		t.Skip("requires paired Correlator fixture")
 	}
-	r, server, _ := liveFixture(t, "true")
+	r, server, zero := liveFixture(t, "true")
 	path := filepath.Join(t.TempDir(), "ca.pem")
 	require.NoError(t, os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0600))
 	cmd := exec.CommandContext(t.Context(), python, script, server.URL, path)
+	pins := t.TempDir()
+	cmd.Env = append(os.Environ(), "OSCAR_TEST_PINS="+pins)
 	output, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(output))
+	target, err := r.receiver.store.InspectPublication()
+	require.NoError(t, err)
+	for name, expected := range map[string]struct {
+		Confirmed Receipt
+		Pending   *Receipt
+	}{
+		"pending": {zero, &target}, "confirmed": {target, nil},
+	} {
+		raw, err := json.Marshal(expected)
+		require.NoError(t, err)
+		actual, err := os.ReadFile(filepath.Join(pins, name))
+		require.NoError(t, err)
+		require.Equal(t, raw, actual)
+	}
 	now := time.Now().Add(time.Second)
 	r.receiver.now = func() time.Time { return now }
 	admitted := 0
