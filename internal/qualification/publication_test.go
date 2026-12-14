@@ -30,7 +30,7 @@ func scopeSelection() Selection {
 
 func attachTest(t *testing.T, s *Store, expected Receipt, ceiling string) *ManagedReceiver {
 	t.Helper()
-	r, err := Attach(s, expected, ceiling, strings.Repeat("x", 32), func(context.Context, model.Alert) error { return nil }, rejectRenewal)
+	r, err := Attach(s, expected, ceiling, strings.Repeat("x", 32), func(context.Context, model.Alert) error { return nil })
 	require.NoError(t, err)
 	return r
 }
@@ -48,7 +48,7 @@ func TestPublicationRestartAndMask(t *testing.T) {
 	require.Error(t, err)
 	s = restart(t, s, now)
 	r := attachTest(t, s, zero, "true")
-	_, err = Attach(s, zero, "true", strings.Repeat("x", 32), r.receiver.submit, rejectRenewal)
+	_, err = Attach(s, zero, "true", strings.Repeat("x", 32), r.receiver.submit)
 	require.ErrorIs(t, err, ErrConflict)
 	id := uuid.NewString()
 	sel := scopeSelection()
@@ -71,7 +71,7 @@ func TestPublicationRestartAndMask(t *testing.T) {
 	wrong := first
 	wrong.Group = "other"
 	for _, want := range []Receipt{zero, wrong} {
-		_, err = Attach(s, want, "true", strings.Repeat("x", 32), r.receiver.submit, rejectRenewal)
+		_, err = Attach(s, want, "true", strings.Repeat("x", 32), r.receiver.submit)
 		require.ErrorIs(t, err, ErrConflict)
 	}
 	r = attachTest(t, s, first, "TRUE")

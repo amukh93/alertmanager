@@ -26,6 +26,15 @@ func (s *Store) Run(ctx context.Context, accept Accept, diagnostics chan<- error
 	if accept == nil {
 		return ErrInvalid
 	}
+	return s.run(ctx, accept, diagnostics)
+}
+
+// RunTimers maintains local waits only. Normal ingress owns all delivery.
+func (s *Store) RunTimers(ctx context.Context, diagnostics chan<- error) error {
+	return s.run(ctx, nil, diagnostics)
+}
+
+func (s *Store) run(ctx context.Context, accept Accept, diagnostics chan<- error) error {
 	if !s.running.CompareAndSwap(false, true) {
 		return ErrConflict
 	}
@@ -51,6 +60,10 @@ func (s *Store) Run(ctx context.Context, accept Accept, diagnostics chan<- error
 			}
 		})
 	}()
+	if accept == nil {
+		<-done
+		return ctx.Err()
+	}
 	retries := make(retrySchedule)
 	everySecond(ctx, func() {
 		if err := s.deliverBatch(ctx, accept, retries); err != nil {

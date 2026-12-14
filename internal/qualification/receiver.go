@@ -26,12 +26,6 @@ import (
 // preserve per-resource ordering and tolerate retries after partial success.
 type Submit func(context.Context, model.Alert) error
 
-// Renew updates only a known, authorized, open projection for this trusted
-// resource and occurrence. It must respect cancellation, tolerate retries,
-// and atomically ignore older lease ends even after a receiver restart.
-// Never create a firing, submit ordinary traffic or reopen an episode here.
-type Renew func(context.Context, Key, uint64, model.Alert) error
-
 // Receiver belongs to one dedicated direct VMAlert scrape notifier. Mount
 // only on its private TLS route with a unique random producer credential.
 type Receiver struct {
@@ -39,7 +33,6 @@ type Receiver struct {
 	scope, producer, group string
 	credential             [32]byte
 	submit                 Submit
-	renew                  Renew
 	now                    func() time.Time
 
 	mu       sync.Mutex
@@ -53,11 +46,11 @@ type ordinaryStart struct {
 	cleared bool
 }
 
-func newReceiver(store *Store, scope, producer, group, token string, submit Submit, renew Renew) (*Receiver, error) {
-	if store == nil || submit == nil || renew == nil || !(Key{scope, producer, group}).valid() || len(token) < 32 || strings.ContainsAny(token, " \t\r\n") {
+func newReceiver(store *Store, scope, producer, group, token string, submit Submit) (*Receiver, error) {
+	if store == nil || submit == nil || !(Key{scope, producer, group}).valid() || len(token) < 32 || strings.ContainsAny(token, " \t\r\n") {
 		return nil, ErrInvalid
 	}
-	return &Receiver{store: store, scope: scope, producer: producer, group: group, credential: sha256.Sum256([]byte("Bearer " + token)), submit: submit, renew: renew, now: time.Now, ordinary: make(map[Key]ordinaryStart)}, nil
+	return &Receiver{store: store, scope: scope, producer: producer, group: group, credential: sha256.Sum256([]byte("Bearer " + token)), submit: submit, now: time.Now, ordinary: make(map[Key]ordinaryStart)}, nil
 }
 
 type sample struct {
@@ -89,8 +82,7 @@ func (r *Receiver) decode(body io.Reader, now time.Time) ([]sample, error) {
 		if a.EndsAt.After(now) && a.EndsAt.Sub(now) < 30*time.Second {
 			return nil, ErrStale
 		}
-		labels := a.Labels.Clone()
-		delete(labels, "severity")
+		labels := a.Labels
 		data, err := json.Marshal(labels)
 		if err != nil {
 			return nil, err
@@ -155,11 +147,18 @@ func (r *Receiver) receive(ctx context.Context, item sample, now time.Time) erro
 	if known && (a.StartsAt.Before(old.start) || a.StartsAt.Equal(old.start) && old.cleared && a.EndsAt.After(now)) {
 		return nil
 	}
+	// A newer wait must not swallow retries for an already admitted alert.
+	if known && a.StartsAt.Equal(old.start) {
+		if !a.EndsAt.After(now) {
+			r.ordinary[item.key] = ordinaryStart{a.StartsAt, true}
+		}
+		return r.submit(ctx, item.alert)
+	}
 	var p Policy
 	if current.enabled && a.StartsAt.After(current.since) && a.StartsAt.After(r.since) && (!known || a.StartsAt.After(old.start)) {
 		p = current.rules.Select(source, item.alert.Labels)
 	}
-	state, err := r.store.observeVMAlertAt(item.key, source, a, p, now, r.now)
+	state, err := r.store.observeVMAlertAt(item.key, source, a, p, now, r.now, true)
 	if errors.Is(err, ErrStale) {
 		return nil
 	}
@@ -174,13 +173,8 @@ func (r *Receiver) receive(ctx context.Context, item sample, now time.Time) erro
 		}
 		r.ordinary[item.key] = ordinaryStart{a.StartsAt, !a.EndsAt.After(now)}
 		return r.submit(ctx, item.alert)
-	case Accepted:
-		if a.EndsAt.After(now) {
-			if !a.EndsAt.After(r.now()) {
-				return ErrStale
-			}
-			return r.renew(ctx, item.key, uint64(a.StartsAt.UnixNano()), item.alert)
-		}
+	case Accepted, Qualified:
+		return ErrConflict
 	}
 	return nil
 }

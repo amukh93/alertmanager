@@ -10,12 +10,16 @@ import (
 	"net/http"
 	"sync"
 
+	"github.com/prometheus/common/model"
+
+	alert_ops "github.com/prometheus/alertmanager/api/v2/restapi/operations/alert"
+	"github.com/prometheus/alertmanager/eventrecorder"
 	q "github.com/prometheus/alertmanager/internal/qualification"
 )
 
 // QualificationConfig is supplied by a trusted startup adapter. The caller
 // independently verifies the binding, fences previous owners and supplies
-// a signed, cancellation-aware acceptor and an ordinary provider submission.
+// credentials. By default all submissions enter ordinary native v2 intake.
 type QualificationConfig struct {
 	Path                  string
 	Limit                 int
@@ -24,8 +28,6 @@ type QualificationConfig struct {
 	Token                 string
 	PublisherKey, ReadKey []byte
 	Submit                q.Submit
-	Renew                 q.Renew
-	Accept                q.Accept
 	Diagnostics           chan<- error
 }
 
@@ -68,7 +70,7 @@ func (r *QualificationRuntime) guard(ctx context.Context, next http.Handler) htt
 // StartQualification is startup-only, on a new API before any requests. Never
 // initialize a missing volume or let two authorities control a receiver.
 func (api *API) StartQualification(ctx context.Context, c QualificationConfig) (*QualificationRuntime, error) {
-	if ctx.Err() != nil || c.Submit == nil || c.Renew == nil || c.Accept == nil || api.qualificationRead != nil || api.persistence != nil || api.actionOwner != nil || len(api.persistenceKey) != 0 {
+	if ctx.Err() != nil || api.qualificationRead != nil || api.persistence != nil || api.actionOwner != nil || len(api.persistenceKey) != 0 {
 		return nil, q.ErrInvalid
 	}
 	keys := [][]byte{[]byte(c.Token), c.PublisherKey, c.ReadKey}
@@ -103,7 +105,13 @@ func (api *API) StartQualification(ctx context.Context, c QualificationConfig) (
 	if err = s.Diagnostics(); err != nil {
 		return nil, err
 	}
-	receiver, err := q.Attach(s, c.Expected, c.Ceiling, c.Token, c.Submit, c.Renew)
+	if err = s.CheckOrdinaryRelease(); err != nil {
+		return nil, err
+	}
+	if c.Submit == nil {
+		c.Submit = api.submitOrdinary
+	}
+	receiver, err := q.Attach(s, c.Expected, c.Ceiling, c.Token, c.Submit)
 	if err != nil {
 		return nil, err
 	}
@@ -121,7 +129,7 @@ func (api *API) StartQualification(ctx context.Context, c QualificationConfig) (
 	ready = true
 	go func() {
 		defer close(r.done)
-		runErr := s.Run(ctx, c.Accept, c.Diagnostics)
+		runErr := s.RunTimers(ctx, c.Diagnostics)
 		r.gate.Lock()
 		defer r.gate.Unlock()
 		if errors.Is(runErr, context.Canceled) {
@@ -148,4 +156,17 @@ func (r *QualificationRuntime) WaitContext(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
+}
+
+func (api *API) submitOrdinary(ctx context.Context, sample model.Alert) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ctx, span := tracer.Start(eventrecorder.WithEventRecording(ctx), "api.postAlertsHandler")
+	defer span.End()
+	result := api.postNativeAlerts(ctx, span, api.logger, []model.Alert{sample}, "")
+	if _, ok := result.(*alert_ops.PostAlertsOK); !ok {
+		return q.ErrDelivery
+	}
+	return nil
 }

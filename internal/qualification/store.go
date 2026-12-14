@@ -45,7 +45,7 @@ var (
 	activeIndex = []byte("active-v2")
 	quarantine  = []byte("invalid-timers-v2")
 	counts      = []byte("wait-count-v3")
-	rows        = []byte("episodes-v1")
+	rows        = []byte("episodes-full-labels-v2")
 	due         = []byte("deadlines-v1")
 	queue       = []byte("delivery-v1")
 	audits      = []byte("release-v1")
@@ -364,10 +364,10 @@ func enqueue(tx *bolt.Tx, r *Row, now time.Time, audit *Release) error {
 // Unverified with ErrConflict means contradictory evidence was fenced durably.
 // Use a pinned Owner for all subsequent events. A new policy is for first admission only.
 func (s *Store) Observe(e Event, p Policy, now time.Time) (State, error) {
-	return s.observeAt(e, p, now, nil)
+	return s.observeAt(e, p, now, nil, false)
 }
 
-func (s *Store) observeAt(e Event, p Policy, now time.Time, clock func() time.Time) (State, error) {
+func (s *Store) observeAt(e Event, p Policy, now time.Time, clock func() time.Time, ordinaryRelease bool) (State, error) {
 	if p.Owner == Immediate || p.Owner == "" && (!p.Types.Allows(e.Source) || p.Seconds == 0 || e.Critical && p.CriticalSeconds == 0) {
 		return Immediate, nil
 	}
@@ -404,7 +404,7 @@ func (s *Store) observeAt(e Event, p Policy, now time.Time, clock func() time.Ti
 		}
 		r := old
 		if !e.StartsAt.IsZero() {
-			if err := s.observeVM(tx, &r, e, p, now, hash); err != nil {
+			if err := s.observeVM(tx, &r, e, p, now, hash, ordinaryRelease); err != nil {
 				if errors.Is(err, errBypassVM) {
 					if old.Head != "" || old.Tail != "" || old.State == Qualified || old.State == Accepted {
 						return ErrConflict

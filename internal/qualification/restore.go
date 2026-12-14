@@ -95,3 +95,20 @@ func (s *Store) Diagnostics() error {
 		return nil
 	})
 }
+
+// CheckOrdinaryRelease refuses journals owned by the experimental delivery
+// worker. Never drain or discard their obligations at ordinary startup.
+func (s *Store) CheckOrdinaryRelease() error {
+	return s.db.View(func(tx *bolt.Tx) error {
+		if k, _ := tx.Bucket(queue).Cursor().First(); k != nil {
+			return ErrConflict
+		}
+		return tx.Bucket(activeIndex).ForEach(func(_, v []byte) error {
+			switch State(v) {
+			case Pending, Verifying, Discarded:
+				return nil
+			}
+			return ErrConflict
+		})
+	})
+}

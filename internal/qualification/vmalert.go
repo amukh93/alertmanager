@@ -28,10 +28,10 @@ type VMAlert struct {
 // original policy for a bound occurrence and the current policy on a new start.
 // The lease end orders refreshes. It is not evidence of a future firing.
 func (s *Store) ObserveVMAlert(key Key, source Source, a VMAlert, p Policy, now time.Time) (State, error) {
-	return s.observeVMAlertAt(key, source, a, p, now, nil)
+	return s.observeVMAlertAt(key, source, a, p, now, nil, false)
 }
 
-func (s *Store) observeVMAlertAt(key Key, source Source, a VMAlert, p Policy, now time.Time, clock func() time.Time) (State, error) {
+func (s *Store) observeVMAlertAt(key Key, source Source, a VMAlert, p Policy, now time.Time, clock func() time.Time, ordinaryRelease bool) (State, error) {
 	if !source.VerifiedScrape || source.Type != "vmalert" {
 		return Immediate, nil
 	}
@@ -54,7 +54,7 @@ func (s *Store) observeVMAlertAt(key Key, source Source, a VMAlert, p Policy, no
 		e.Sequence = math.MaxUint64
 	}
 
-	return s.observeAt(e, p, now, clock)
+	return s.observeAt(e, p, now, clock, ordinaryRelease)
 }
 
 // A zero hint means active. Terminal hints protect only their own and older
@@ -73,7 +73,7 @@ func (r Row) vmBound() bool {
 // observeVM runs inside the same transaction as delivery. Only a fresh,
 // still-firing refresh can resume a saved timer. A clear never creates a
 // firing retrospectively. Already qualified handoffs retain their exact order.
-func (s *Store) observeVM(tx *bolt.Tx, r *Row, e Event, p Policy, now time.Time, hash [32]byte) error {
+func (s *Store) observeVM(tx *bolt.Tx, r *Row, e Event, p Policy, now time.Time, hash [32]byte, ordinaryRelease bool) error {
 	if r.State != "" && r.StartsAt.IsZero() {
 		return ErrConflict
 	}
@@ -178,6 +178,11 @@ func (s *Store) observeVM(tx *bolt.Tx, r *Row, e Event, p Policy, now time.Time,
 		}
 	}
 	if now.After(r.Deadline) || e.Critical && r.Policy.CriticalSeconds == 0 {
+		// The private receiver transfers ownership exactly like an ordinary
+		// bypass. Its caller submits the live sample after the transaction.
+		if ordinaryRelease {
+			return errBypassVM
+		}
 		return enqueue(tx, r, now, nil)
 	}
 	return nil

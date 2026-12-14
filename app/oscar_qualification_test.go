@@ -28,19 +28,18 @@ import (
 	"github.com/prometheus/alertmanager/api"
 	"github.com/prometheus/alertmanager/config"
 	q "github.com/prometheus/alertmanager/internal/qualification"
+	"github.com/prometheus/alertmanager/provider/mem"
 )
 
 func qualificationFixture(t *testing.T) *api.QualificationConfig {
 	t.Helper()
-	c := &api.QualificationConfig{Path: filepath.Join(t.TempDir(), "waits"), Limit: 100, Ceiling: "true", Token: strings.Repeat("x", 32), PublisherKey: bytes.Repeat([]byte("p"), 32), ReadKey: bytes.Repeat([]byte("r"), 32),
-		Renew:  func(context.Context, q.Key, uint64, model.Alert) error { return q.ErrInvalid },
-		Submit: func(context.Context, model.Alert) error { return q.ErrInvalid }, Accept: func(context.Context, []q.Delivery) ([]string, error) { return nil, q.ErrDelivery }}
+	c := &api.QualificationConfig{Path: filepath.Join(t.TempDir(), "waits"), Limit: 100, Ceiling: "true", Token: strings.Repeat("x", 32), PublisherKey: bytes.Repeat([]byte("p"), 32), ReadKey: bytes.Repeat([]byte("r"), 32)}
 	s, err := q.Open(c.Path, true, c.Limit)
 	require.NoError(t, err)
 	defer s.Close()
 	receipt, err := s.InitializePublication(q.Binding{Scope: "site", Producer: "vm", Group: "infra"})
 	require.NoError(t, err)
-	r, err := q.Attach(s, receipt, c.Ceiling, c.Token, c.Submit, c.Renew)
+	r, err := q.Attach(s, receipt, c.Ceiling, c.Token, func(context.Context, model.Alert) error { return q.ErrInvalid })
 	require.NoError(t, err)
 	c.Expected, err = r.Apply(0, uuid.NewString(), q.Selection{Excluded: []string{"snmp", "smtp", "webhook"}, Included: []string{"vmalert"}, Rules: []config.PersistenceRule{{ID: "1777bf37-9333-4d2b-96fc-731c346470b5", Name: "cpu", DurationSeconds: 3, Matchers: []config.ManagedInhibitionMatcher{{Label: "alertname", Operator: "=", Value: "cpu"}}}}})
 	require.NoError(t, err)
@@ -89,13 +88,14 @@ func qualificationPage(t *testing.T, client *http.Client, url string, key []byte
 
 func TestAppQualificationRestart(t *testing.T) {
 	c := qualificationFixture(t)
-	received := make(chan q.Delivery, 4)
-	c.Accept = func(ctx context.Context, g []q.Delivery) ([]string, error) {
-		received <- g[0]
-		return []string{g[0].ID}, nil
-	}
+	var provider *mem.Alerts
 	start := func() (*App, QualificationHandlers, *httptest.Server) {
-		a := newQualificationApp(t, c)
+		opts := testOptions(t)
+		opts.Qualification = c
+		opts.ProbeHandler = func(p *mem.Alerts) http.Handler { provider = p; return http.NotFoundHandler() }
+		a, err := New(opts)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = a.Stop(context.Background()) })
 		_, ok := a.QualificationHandlers()
 		require.False(t, ok)
 		require.NoError(t, a.Start())
@@ -125,23 +125,34 @@ func TestAppQualificationRestart(t *testing.T) {
 	require.False(t, ok)
 	b, h, private := start()
 	require.Contains(t, qualificationPage(t, private.Client(), private.URL, c.ReadKey, 200), `"verifying"`)
-	select {
-	case <-received:
-		t.Fatal("released without refresh")
-	case <-time.After(4 * time.Second):
-	}
+	time.Sleep(4 * time.Second)
+	_, err := provider.Get(alert.Fingerprint())
+	require.Error(t, err)
 	require.Contains(t, qualificationPage(t, private.Client(), private.URL, c.ReadKey, 200), `"verifying"`)
 	alert.EndsAt = alert.EndsAt.Add(time.Minute)
 	require.Equal(t, 200, qualificationPost(h.Intake, c.Token, alert))
-	select {
-	case d := <-received:
-		require.Equal(t, "1777bf37-9333-4d2b-96fc-731c346470b5", d.Rule)
-	case <-time.After(4 * time.Second):
-		t.Fatal("worker never delivered")
-	}
+	stored, err := provider.Get(alert.Fingerprint())
+	require.NoError(t, err)
+	require.True(t, stored.StartsAt.Equal(alert.StartsAt))
+	require.True(t, stored.EndsAt.Equal(alert.EndsAt))
+	require.NotContains(t, qualificationPage(t, private.Client(), private.URL, c.ReadKey, 200), `"verifying"`)
+	alert.EndsAt = alert.EndsAt.Add(time.Minute)
+	require.Equal(t, 200, qualificationPost(h.Intake, c.Token, alert))
+	stored, err = provider.Get(alert.Fingerprint())
+	require.NoError(t, err)
+	require.True(t, stored.EndsAt.Equal(alert.EndsAt))
+	alert.EndsAt = time.Now().UTC()
+	require.Equal(t, 200, qualificationPost(h.Intake, c.Token, alert))
+	stored, err = provider.Get(alert.Fingerprint())
+	require.NoError(t, err)
+	require.True(t, stored.Resolved())
 	require.NoError(t, b.Stop(t.Context()))
 	s, err := q.OpenPinned(c.Path, c.Limit, c.Expected)
 	require.NoError(t, err)
+	require.NoError(t, s.CheckOrdinaryRelease())
+	queued, err := s.Outbox(5)
+	require.NoError(t, err)
+	require.Empty(t, queued)
 	require.NoError(t, s.Close())
 }
 

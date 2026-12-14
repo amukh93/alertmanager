@@ -177,8 +177,8 @@ type ManagedReceiver struct {
 	ceiling  string
 }
 
-func Attach(s *Store, expected Receipt, ceiling, token string, submit Submit, renew Renew) (*ManagedReceiver, error) {
-	r, err := newReceiver(s, expected.Scope, expected.Producer, expected.Group, token, submit, renew)
+func Attach(s *Store, expected Receipt, ceiling, token string, submit Submit) (*ManagedReceiver, error) {
+	r, err := newReceiver(s, expected.Scope, expected.Producer, expected.Group, token, submit)
 	if err != nil {
 		return nil, err
 	}
