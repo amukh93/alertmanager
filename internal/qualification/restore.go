@@ -103,8 +103,15 @@ func (s *Store) CheckOrdinaryRelease() error {
 		if k, _ := tx.Bucket(queue).Cursor().First(); k != nil {
 			return ErrConflict
 		}
-		return tx.Bucket(activeIndex).ForEach(func(_, v []byte) error {
-			switch State(v) {
+		return tx.Bucket(rows).ForEach(func(k, v []byte) error {
+			var row Row
+			if err := read(v, &row); err != nil || !bytes.Equal(k, row.Key.bytes()) {
+				return ErrInvalid
+			}
+			if row.Head != "" || row.Tail != "" {
+				return ErrConflict
+			}
+			switch row.State {
 			case Pending, Verifying, Discarded:
 				return nil
 			}

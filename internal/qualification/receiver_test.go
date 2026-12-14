@@ -301,3 +301,51 @@ func TestOrdinaryReleaseRejectsExperimentalJournal(t *testing.T) {
 	require.Empty(t, s.deliveries(t))
 	require.ErrorIs(t, s.CheckOrdinaryRelease(), ErrConflict)
 }
+
+func TestOrdinaryRotationPreservesFreshWait(t *testing.T) {
+	s, _, now := fixture(t)
+	sent := 0
+	r, err := NewReceiver(s, "site", "producer", "infra", strings.Repeat("b", 32), func(context.Context, model.Alert) error { sent++; return nil })
+	require.NoError(t, err)
+	r.now = func() time.Time { return now }
+	rules := []config.PersistenceRule{{ID: "1777bf37-9333-4d2b-96fc-731c346470b5", Name: "cpu", DurationSeconds: 60, Matchers: []config.ManagedInhibitionMatcher{{Label: "alertname", Operator: "=", Value: "cpu"}}}}
+	require.NoError(t, r.Publish(1, TypeSettings{Included: []string{"vmalert"}}, rules))
+	now = now.Add(time.Second)
+	makeSample := func(name string) sample {
+		a := model.Alert{Labels: model.LabelSet{"type": "vmalert", "alertgroup": "infra", "alertname": model.LabelValue(name)}, StartsAt: now, EndsAt: now.Add(5 * time.Minute)}
+		raw, err := json.Marshal([]model.Alert{a})
+		require.NoError(t, err)
+		items, err := r.decode(bytes.NewReader(raw), now)
+		require.NoError(t, err)
+		return items[0]
+	}
+	for i := 1; i <= s.limit+1; i++ {
+		require.NoError(t, r.receive(t.Context(), makeSample(strings.Repeat("x", i)), now))
+	}
+	cpu := makeSample("cpu")
+	require.NoError(t, r.receive(t.Context(), cpu, now))
+	require.Len(t, s.rows(t), 1)
+	require.Equal(t, s.limit+1, sent)
+	now = now.Add(61 * time.Second)
+	cpu.vm.EndsAt = cpu.vm.EndsAt.Add(time.Minute)
+	cpu.alert.EndsAt = cpu.vm.EndsAt
+	require.NoError(t, r.receive(t.Context(), cpu, now))
+	require.Empty(t, s.rows(t))
+	for i := 1; i <= s.limit+1; i++ {
+		require.NoError(t, r.receive(t.Context(), makeSample(strings.Repeat("y", i)), now))
+	}
+	before := sent
+	require.NoError(t, r.receive(t.Context(), cpu, now))
+	require.Equal(t, before+1, sent)
+	require.Empty(t, s.rows(t))
+}
+
+func TestOrdinaryReleaseRejectsUnindexedAccepted(t *testing.T) {
+	s, e, n := fixture(t)
+	_, err := s.Observe(e, policy(), n)
+	require.NoError(t, err)
+	cmd := Release{Key: e.Key, Occurrence: e.Occurrence, Revision: 5, Actor: "admin", Reason: "wrong rule", Request: "r1-cpu", Authorized: true}
+	require.NoError(t, s.Release(cmd, n))
+	require.NoError(t, s.Ack(s.deliveries(t)[0].ID))
+	require.ErrorIs(t, s.CheckOrdinaryRelease(), ErrConflict)
+}

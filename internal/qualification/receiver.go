@@ -35,11 +35,16 @@ type Receiver struct {
 	submit                 Submit
 	now                    func() time.Time
 
-	mu       sync.Mutex
-	policy   atomic.Pointer[compiledPolicy]
-	since    time.Time
-	ordinary map[Key]ordinaryStart
+	mu        sync.Mutex
+	policy    atomic.Pointer[compiledPolicy]
+	pins      map[Key]leasePin
+	nextSweep time.Time
+	ordinary  map[Key]ordinaryStart
 }
+
+// leasePin keeps a released occurrence on ordinary intake even if unrelated
+// traffic rotates the short-lived deduplication cache. Never store payloads.
+type leasePin struct{ start, end time.Time }
 
 type ordinaryStart struct {
 	start   time.Time
@@ -50,7 +55,7 @@ func newReceiver(store *Store, scope, producer, group, token string, submit Subm
 	if store == nil || submit == nil || !(Key{scope, producer, group}).valid() || len(token) < 32 || strings.ContainsAny(token, " \t\r\n") {
 		return nil, ErrInvalid
 	}
-	return &Receiver{store: store, scope: scope, producer: producer, group: group, credential: sha256.Sum256([]byte("Bearer " + token)), submit: submit, now: time.Now, ordinary: make(map[Key]ordinaryStart)}, nil
+	return &Receiver{store: store, scope: scope, producer: producer, group: group, credential: sha256.Sum256([]byte("Bearer " + token)), submit: submit, now: time.Now, ordinary: make(map[Key]ordinaryStart), pins: make(map[Key]leasePin)}, nil
 }
 
 type sample struct {
@@ -151,6 +156,21 @@ func (r *Receiver) receive(ctx context.Context, item sample, now time.Time) erro
 	if current == nil {
 		return ErrConflict
 	}
+	pin, pinned := r.pins[item.key]
+	if pinned && a.StartsAt.Before(pin.start) {
+		return nil
+	}
+	if pinned && pin.start.Equal(a.StartsAt) {
+		if a.EndsAt.After(pin.end) {
+			r.pins[item.key] = leasePin{a.StartsAt, a.EndsAt}
+		}
+		err := r.submit(ctx, item.alert)
+		if err == nil && !a.EndsAt.After(now) {
+			delete(r.pins, item.key)
+			r.remember(item.key, ordinaryStart{a.StartsAt, true})
+		}
+		return err
+	}
 	old, known := r.ordinary[item.key]
 	if known && (a.StartsAt.Before(old.start) || a.StartsAt.Equal(old.start) && old.cleared && a.EndsAt.After(now)) {
 		return nil
@@ -163,8 +183,25 @@ func (r *Receiver) receive(ctx context.Context, item sample, now time.Time) erro
 		return r.submit(ctx, item.alert)
 	}
 	var p Policy
-	if current.enabled && a.StartsAt.After(current.since) && a.StartsAt.After(r.since) && (!known || a.StartsAt.After(old.start)) {
+	if current.enabled && a.StartsAt.After(current.since) && (!known || a.StartsAt.After(old.start)) {
 		p = current.rules.Select(source, item.alert.Labels)
+	}
+	// Only a live wait can transfer to ordinary processing. Reserve
+	// capacity before transfer so no active lease is evicted under load.
+	hint, bound := r.store.vmBound.Load(item.key)
+	transferring := bound && hint.(time.Time).IsZero() && a.EndsAt.After(now)
+	if transferring && !pinned && len(r.pins) >= r.store.limit {
+		if !now.Before(r.nextSweep) {
+			for k, v := range r.pins {
+				if !v.end.After(now) {
+					delete(r.pins, k)
+				}
+			}
+			r.nextSweep = now.Add(time.Second)
+		}
+		if len(r.pins) >= r.store.limit {
+			return ErrCapacity
+		}
 	}
 	state, err := r.store.observeVMAlertAt(item.key, source, a, p, now, r.now, true)
 	if errors.Is(err, ErrStale) {
@@ -175,14 +212,22 @@ func (r *Receiver) receive(ctx context.Context, item sample, now time.Time) erro
 	}
 	switch state {
 	case Immediate:
-		if !known && len(r.ordinary) >= r.store.limit {
-			clear(r.ordinary)
-			r.since = r.now()
+		if transferring {
+			delete(r.ordinary, item.key)
+			r.pins[item.key] = leasePin{a.StartsAt, a.EndsAt}
+		} else {
+			r.remember(item.key, ordinaryStart{a.StartsAt, !a.EndsAt.After(now)})
 		}
-		r.ordinary[item.key] = ordinaryStart{a.StartsAt, !a.EndsAt.After(now)}
 		return r.submit(ctx, item.alert)
 	case Accepted, Qualified:
 		return ErrConflict
 	}
 	return nil
+}
+
+func (r *Receiver) remember(k Key, start ordinaryStart) {
+	if len(r.ordinary) >= r.store.limit {
+		clear(r.ordinary)
+	}
+	r.ordinary[k] = start
 }
