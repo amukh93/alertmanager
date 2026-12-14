@@ -28,6 +28,10 @@ type VMAlert struct {
 // original policy for a bound occurrence and the current policy on a new start.
 // The lease end orders refreshes. It is not evidence of a future firing.
 func (s *Store) ObserveVMAlert(key Key, source Source, a VMAlert, p Policy, now time.Time) (State, error) {
+	return s.observeVMAlertAt(key, source, a, p, now, nil)
+}
+
+func (s *Store) observeVMAlertAt(key Key, source Source, a VMAlert, p Policy, now time.Time, clock func() time.Time) (State, error) {
 	if !source.VerifiedScrape || source.Type != "vmalert" {
 		return Immediate, nil
 	}
@@ -50,7 +54,7 @@ func (s *Store) ObserveVMAlert(key Key, source Source, a VMAlert, p Policy, now 
 		e.Sequence = math.MaxUint64
 	}
 
-	return s.Observe(e, p, now)
+	return s.observeAt(e, p, now, clock)
 }
 
 // A zero hint means active. Terminal hints protect only their own and older

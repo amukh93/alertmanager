@@ -159,7 +159,7 @@ func (r *Receiver) receive(ctx context.Context, item sample, now time.Time) erro
 	if current.enabled && a.StartsAt.After(current.since) && a.StartsAt.After(r.since) && (!known || a.StartsAt.After(old.start)) {
 		p = current.rules.Select(source, item.alert.Labels)
 	}
-	state, err := r.store.ObserveVMAlert(item.key, source, a, p, now)
+	state, err := r.store.observeVMAlertAt(item.key, source, a, p, now, r.now)
 	if errors.Is(err, ErrStale) {
 		return nil
 	}

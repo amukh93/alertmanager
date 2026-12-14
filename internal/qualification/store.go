@@ -364,6 +364,10 @@ func enqueue(tx *bolt.Tx, r *Row, now time.Time, audit *Release) error {
 // Unverified with ErrConflict means contradictory evidence was fenced durably.
 // Use a pinned Owner for all subsequent events. A new policy is for first admission only.
 func (s *Store) Observe(e Event, p Policy, now time.Time) (State, error) {
+	return s.observeAt(e, p, now, nil)
+}
+
+func (s *Store) observeAt(e Event, p Policy, now time.Time, clock func() time.Time) (State, error) {
 	if p.Owner == Immediate || p.Owner == "" && (!p.Types.Allows(e.Source) || p.Seconds == 0 || e.Critical && p.CriticalSeconds == 0) {
 		return Immediate, nil
 	}
@@ -382,6 +386,11 @@ func (s *Store) Observe(e Event, p Policy, now time.Time) (State, error) {
 	defer s.mu.Unlock()
 	if s.closed {
 		return "", bolt.ErrDatabaseNotOpen
+	}
+	// Keep the arrival timestamp for classification. Never turn a firing
+	// into a clear because it waited behind another transaction.
+	if clock != nil && !e.Clear && !e.ValidUntil.After(clock()) {
+		return "", ErrConflict
 	}
 	if state, err := s.renew(e, hash, now); err != nil || state != "" {
 		return state, err

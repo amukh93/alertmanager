@@ -124,6 +124,20 @@ func TestReceiver(t *testing.T) {
 	require.Equal(t, 503, post(token, c))
 	require.Empty(t, renewed)
 	require.Empty(t, db.deliveries(t))
+	// The first guard is before the store mutex. Advance the test clock
+	// at the under-lock check and verify the failed refresh left no mark.
+	callsToClock := 0
+	r.now = func() time.Time {
+		callsToClock++
+		if callsToClock >= 3 {
+			return c.EndsAt
+		}
+		return now
+	}
+	require.Equal(t, 503, post(token, c))
+	require.Empty(t, db.marks)
+	require.Empty(t, db.deliveries(t))
+	require.Empty(t, renewed)
 	r.now = func() time.Time { return now }
 	fail = true
 	require.Equal(t, 503, post(token, c))
