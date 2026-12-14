@@ -44,6 +44,11 @@ func (s *Store) observeVMAlertAt(key Key, source Source, a VMAlert, p Policy, no
 		}
 		p = Policy{Owner: Pending, bypassVM: true}
 	}
+	// Only new or retained waits require a minimum lease. Ordinary
+	// deliveries already bypassed above still use receiver replay protection.
+	if ordinaryRelease && shortWaitValidity(a.EndsAt, now) {
+		return "", ErrConflict
+	}
 	if a.StartsAt.Unix() <= 0 || a.StartsAt.Year() > 2200 || a.StartsAt.After(now) || a.EndsAt.Before(a.StartsAt) || a.EndsAt.Year() > 2200 {
 		return "", ErrInvalid
 	}

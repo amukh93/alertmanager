@@ -496,6 +496,12 @@ func TestSharedNotifier(t *testing.T) {
 	require.Equal(t, excluded.Labels, sent[2].Labels)
 	require.Len(t, s.rows(t), 1)
 	require.Empty(t, r.ordinary)
+	require.NoError(t, r.Publish(2, TypeSettings{}, []config.PersistenceRule{}))
+	shortRetry := held
+	shortRetry.EndsAt = now.Add(10 * time.Second)
+	require.Equal(t, 503, send(shortRetry))
+	require.Len(t, sent, 3)
+	require.Len(t, s.rows(t), 1)
 	r.capacity = 0
 	fail = true
 	require.Equal(t, 503, send(other))
@@ -523,4 +529,50 @@ func TestSharedNotifier(t *testing.T) {
 	r.policy.Store(nil)
 	require.Equal(t, 503, send(held, other))
 	require.Len(t, sent, 6)
+}
+
+func TestSharedOrdinaryShortLease(t *testing.T) {
+	s, _, now := fixture(t)
+	token := strings.Repeat("v", 32)
+	calls := 0
+	fail := false
+	r, err := NewReceiver(s, "site", "vm", "infra", token, func(context.Context, model.Alert) error {
+		if fail {
+			return ErrDelivery
+		}
+		calls++
+		return nil
+	})
+	require.NoError(t, err)
+	r.now = func() time.Time { return now }
+	r.capacity = 1
+	shared := (&ManagedReceiver{receiver: r}).SharedNotifier()
+	send := func(name string, start, end time.Time) int {
+		raw, err := json.Marshal([]model.Alert{{Labels: model.LabelSet{"type": "vmalert", "alertgroup": "infra", "alertname": model.LabelValue(name)}, StartsAt: start, EndsAt: end}})
+		require.NoError(t, err)
+		req := httptest.NewRequest("POST", "https://vm/api/v2/alerts", bytes.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		shared.ServeHTTP(w, req)
+		return w.Code
+	}
+	require.NoError(t, r.Publish(1, TypeSettings{}, []config.PersistenceRule{}))
+	require.NoError(t, s.Close())
+	now = now.Add(time.Second)
+	start := now
+	end := now.Add(10 * time.Second)
+	fail = true
+	require.Equal(t, 503, send("cpu", start, end))
+	fail = false
+	require.Equal(t, 200, send("cpu", start, end))
+	require.Equal(t, 503, send("other", start, end))
+	now = now.Add(time.Second)
+	require.Equal(t, 200, send("cpu", start, now))
+	require.NoError(t, r.Publish(2, TypeSettings{Included: []string{"vmalert"}}, scopeSelection().Rules))
+	require.Equal(t, 200, send("cpu", start, end))
+	require.Equal(t, 2, calls)
+	r.capacity = 2
+	now = now.Add(time.Second)
+	require.Equal(t, 200, send("unmatched", now, end))
+	require.Equal(t, 3, calls)
 }

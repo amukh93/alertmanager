@@ -169,11 +169,6 @@ func (r *Receiver) serve(w http.ResponseWriter, req *http.Request, shared bool) 
 			}
 			continue
 		}
-		// One stale bound member cannot suppress an unrelated ordinary firing.
-		if shared && shortWaitValidity(item.alert.EndsAt, now) {
-			status = http.StatusServiceUnavailable
-			continue
-		}
 		if err := r.receive(req.Context(), item, now); err != nil {
 			status = http.StatusServiceUnavailable
 		}
