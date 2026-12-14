@@ -6,12 +6,15 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"math/big"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,16 +27,25 @@ import (
 
 func privateFixture(t *testing.T) (*QualificationListener, *http.Client) {
 	t.Helper()
-	fixture := httptest.NewTLSServer(http.NotFoundHandler())
-	defer fixture.Close()
-	pair := fixture.TLS.Certificates[0]
-	raw, err := x509.MarshalPKCS8PrivateKey(pair.PrivateKey)
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	now := time.Now()
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, public, private)
+	require.NoError(t, err)
+	cert, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	roots := x509.NewCertPool()
+	roots.AddCert(cert)
+	raw, err := x509.MarshalPKCS8PrivateKey(private)
 	require.NoError(t, err)
 	dir := t.TempDir()
 	config := &QualificationListener{Address: freeLoopbackAddr(t), CertFile: filepath.Join(dir, "cert.pem"), KeyFile: filepath.Join(dir, "key.pem")}
-	require.NoError(t, os.WriteFile(config.CertFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: pair.Certificate[0]}), 0600))
+	require.NoError(t, os.WriteFile(config.CertFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600))
 	require.NoError(t, os.WriteFile(config.KeyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: raw}), 0600))
-	client := fixture.Client()
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}}}
+	t.Cleanup(client.CloseIdleConnections)
 	client.Timeout = 4 * time.Second
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return config, client
@@ -101,7 +113,6 @@ func assertPrivateReleased(t *testing.T, address string) {
 }
 
 func TestAppQualificationPrivateSetup(t *testing.T) {
-	cfg, _ := privateFixture(t)
 	c := qualificationFixture(t)
 	for _, addr := range []string{"", ":9000", "0.0.0.0:9000", "127.0.0.1:0", "8.8.8.8:9000", "localhost:9000", "[::]:9000", "[::ffff:0.0.0.0]:9000", "[::ffff:8.8.8.8]:9000", "[::1%zone]:9000", "224.0.0.1:9000"} {
 		require.Error(t, validateQualificationAddress(addr))
@@ -109,6 +120,7 @@ func TestAppQualificationPrivateSetup(t *testing.T) {
 	live, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer live.Close()
+	cfg, _ := privateFixture(t)
 	for _, kind := range []string{"unenrolled", "missing key", "occupied", "never started", "missing volume"} {
 		t.Run(kind, func(t *testing.T) {
 			opts := testOptions(t)
