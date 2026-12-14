@@ -67,8 +67,13 @@ func qualificationPost(h http.Handler, token string, alert model.Alert) int {
 
 func qualificationPage(t *testing.T, client *http.Client, url string, key []byte, want int) string {
 	t.Helper()
+	return signedQualificationPage(t, client, url, key, want, 2)
+}
+
+func signedQualificationPage(t *testing.T, client *http.Client, url string, key []byte, want, version int) string {
+	t.Helper()
 	const path = "/api/v2/oscar/alerts/scoped-page"
-	const body = `{"version":2,"scope":{"unrestricted":true,"allow":[],"deny":[]},"query":{}}`
+	body := fmt.Sprintf(`{"version":%d,"scope":{"unrestricted":true,"allow":[],"deny":[]},"query":{}}`, version)
 	req, err := http.NewRequest("POST", url+path, strings.NewReader(body))
 	require.NoError(t, err)
 	stamp := fmt.Sprint(time.Now().Unix())
@@ -167,7 +172,13 @@ func TestAppQualificationEnrollment(t *testing.T) {
 	require.NoError(t, before.Stop(t.Context()))
 	for _, change := range []func(*Options){
 		func(o *Options) { o.ClusterBindAddr = "127.0.0.1:0" },
-		func(o *Options) { o.ActionOwner.OperatorKeyFile = "configured" },
+		func(o *Options) { o.ActionOwner.PolicyKeyFile = "configured" },
+		func(o *Options) {
+			o.ActionOwner.Enabled = true
+			copy := *c
+			copy.Submit = func(context.Context, model.Alert) error { return nil }
+			o.Qualification = &copy
+		},
 		func(o *Options) { o.PersistenceKey = bytes.Repeat([]byte("l"), 32) },
 		func(o *Options) { o.InhibitionKey = c.ReadKey },
 		func(o *Options) {
@@ -320,4 +331,25 @@ func checkPublication(t *testing.T, a *App, handler http.Handler, c *api.Qualifi
 		require.Equal(t, "status", reply.Operation)
 		require.Equal(t, c.Expected, reply.Receipt)
 	}
+}
+
+func TestAppQualificationWithOperator(t *testing.T) {
+	c := qualificationFixture(t)
+	opts := testOptions(t)
+	opts.Qualification = c
+	key := []byte(strings.Repeat("o", 32))
+	opts.ActionOwner.OperatorKeyFile = filepath.Join(t.TempDir(), "operator")
+	require.NoError(t, os.WriteFile(opts.ActionOwner.OperatorKeyFile, append(key, '\n'), 0600))
+	a, err := New(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = a.Stop(context.Background()) })
+	require.NoError(t, a.Start())
+	h, ok := a.QualificationHandlers()
+	require.True(t, ok)
+	private := httptest.NewTLSServer(h.Scoped)
+	defer private.Close()
+	signedQualificationPage(t, http.DefaultClient, "http://"+a.Addr(), key, 200, 1)
+	qualificationPage(t, http.DefaultClient, "http://"+a.Addr(), key, 400)
+	qualificationPage(t, private.Client(), private.URL, key, 401)
+	qualificationPage(t, private.Client(), private.URL, c.ReadKey, 200)
 }

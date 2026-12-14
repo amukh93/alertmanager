@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -62,10 +63,11 @@ func TestNativeQualificationPage(t *testing.T) {
 		require.NoError(t, err)
 	}
 	observe(now)
+	private := api.scopedPageReader(http.NotFoundHandler(), []byte(scopeTestKey), true)
 	read := func(version int, team, query string) models.OscarAlertPage {
 		body := fmt.Sprintf(`{"version":%d,"scope":{"unrestricted":false,"allow":[{"items":[{"field":"label:team","operator":"equals","value":"%s"}]}],"deny":[]},"query":%s}`, version, team, query)
 		w := newScopedRecorder()
-		api.Handler.ServeHTTP(w, scopedRequest(body, "native-scoped-page-v1", time.Now()))
+		private.ServeHTTP(w, scopedRequest(body, "native-scoped-page-v1", time.Now()))
 		require.Equal(t, 200, w.Code, w.Body.String())
 		require.Equal(t, fmt.Sprint(version), w.Header().Get("X-Oscar-Scoped-Page-Version"))
 		var result models.OscarAlertPage
@@ -104,7 +106,7 @@ func TestNativeQualificationPage(t *testing.T) {
 		if python == "" || script == "" {
 			t.Skip("requires explicit paired Python interpreter and test script")
 		}
-		server := httptest.NewServer(api.Handler)
+		server := httptest.NewServer(private)
 		defer server.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		defer cancel()

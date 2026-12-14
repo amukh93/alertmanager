@@ -40,8 +40,14 @@ func (o *Options) prepareQualification() error {
 	if o.Qualification == nil {
 		return nil
 	}
-	if o.ClusterBindAddr != "" || o.ActionOwner.Enabled || o.ActionOwner.OperatorKeyFile != "" || o.ActionOwner.PolicyKeyFile != "" || o.ActionOwner.StoreKeyFile != "" || len(o.PersistenceKey) > 0 {
+	if o.ClusterBindAddr != "" || len(o.PersistenceKey) > 0 {
 		return errors.New("qualification requires an independent single owner")
+	}
+	if !o.ActionOwner.Enabled && (o.ActionOwner.PolicyKeyFile != "" || o.ActionOwner.StoreKeyFile != "") {
+		return errors.New("qualification requires enabled actions or operator-only access")
+	}
+	if o.ActionOwner.Enabled && o.Qualification.Submit != nil {
+		return errors.New("qualification with native actions requires ordinary intake")
 	}
 	c := *o.Qualification
 	c.ReadKey = bytes.Clone(c.ReadKey)

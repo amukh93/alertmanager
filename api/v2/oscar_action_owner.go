@@ -8,6 +8,7 @@ import (
 	"cmp"
 	"container/list"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1724,7 +1725,17 @@ func (o *nativeActionOwner) Eligibility(ctx context.Context, refs []EpisodeRef) 
 // InstallActionOwner installs the private command guard outside the existing mutation guards.
 type ActionDialer = func(context.Context, string, string) (net.Conn, error)
 
+// Keep startup collision checks tied to the bytes actually loaded, even if
+// mounted files rotate before the private wait store opens.
+type actionCredentials struct {
+	digests    [][sha256.Size]byte
+	incomplete bool
+}
+
 func (api *API) InstallActionOwner(c ActionOwnerConfig, dial ...ActionDialer) error {
+	if api.qualificationRead != nil {
+		return errors.New("install actions before qualification")
+	}
 	episodes, handoffs, err := c.bounds()
 	if c.Enabled && err != nil {
 		return err
@@ -1755,8 +1766,10 @@ func (api *API) InstallActionOwner(c ActionOwnerConfig, dial ...ActionDialer) er
 		}
 		used[string(k)] = true
 		keys[sender] = k
+		api.actionCredentials.digests = append(api.actionCredentials.digests, sha256.Sum256(k))
 	}
 	if !c.Enabled {
+		api.actionCredentials.incomplete = c.PolicyKeyFile != "" || c.StoreKeyFile != ""
 		// The operator may also read with actions offline; reject a shared configured store key.
 		if len(keys["operator"]) != 0 && c.StoreKeyFile != "" {
 			storeKey, err := os.ReadFile(c.StoreKeyFile)
@@ -1783,6 +1796,7 @@ func (api *API) InstallActionOwner(c ActionOwnerConfig, dial ...ActionDialer) er
 	if used[client.token] {
 		return errors.New("reused native action store credential")
 	}
+	api.actionCredentials.digests = append(api.actionCredentials.digests, sha256.Sum256([]byte(client.token)))
 	if c.AuthorityID == "" {
 		c.AuthorityID = defaultActionAuthority
 	}

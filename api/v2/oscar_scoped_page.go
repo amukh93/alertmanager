@@ -216,6 +216,10 @@ func (s *pageScope) matches(source *alert.Alert, fold *oscarCaseFolder) bool {
 }
 
 func (api *API) scopedPageRoutes(next http.Handler, key []byte) http.Handler {
+	return api.scopedPageReader(next, key, false)
+}
+
+func (api *API) scopedPageReader(next http.Handler, key []byte, private bool) http.Handler {
 	inFlight := make(chan struct{}, 8)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != scopedPagePath {
@@ -313,7 +317,7 @@ func (api *API) scopedPageRoutes(next http.Handler, key []byte) http.Handler {
 			Scope   scopeWire  `json:"scope"`
 			Query   url.Values `json:"query"`
 		}
-		if !validScopeEscapes(raw) || !decodeAction(raw, &body) || (body.Version != 1 && (body.Version != 2 || api.qualificationRead == nil)) || body.Query == nil {
+		if !validScopeEscapes(raw) || !decodeAction(raw, &body) || (body.Version != 1 && (body.Version != 2 || !private || api.qualificationRead == nil)) || body.Query == nil {
 			w.WriteHeader(400)
 			return
 		}

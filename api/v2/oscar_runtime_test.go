@@ -10,6 +10,7 @@ import (
 
 	"net/http"
 	"net/http/httptest"
+	"os"
 
 	"path/filepath"
 	"strings"
@@ -139,6 +140,43 @@ func TestQualificationCompletedDrainWins(t *testing.T) {
 			r := &QualificationRuntime{done: make(chan struct{}), err: result}
 			close(r.done)
 			require.ErrorIs(t, r.WaitContext(ctx), result)
+		}
+	}
+}
+
+func TestQualificationStartupActionCredentials(t *testing.T) {
+	c := trialConfig(t)
+	for _, enabled := range []bool{false, true} {
+		api := trialAPI(t)
+		file := func(name, value string) string {
+			path := filepath.Join(t.TempDir(), name)
+			require.NoError(t, os.WriteFile(path, []byte(value+"\n"), 0600))
+			return path
+		}
+		owner := ActionOwnerConfig{Enabled: enabled, Scheme: "http", OperatorKeyFile: file("operator", c.Token)}
+		if enabled {
+			owner.StoreKeyFile = file("store", string(c.ReadKey))
+			owner.PolicyKeyFile = file("policy", string(c.PublisherKey))
+		}
+		require.NoError(t, api.InstallActionOwner(owner))
+		require.NoError(t, os.Remove(owner.OperatorKeyFile))
+		for i := 0; i < 3; i++ {
+			if !enabled && i != 0 {
+				continue
+			}
+			bad := c
+			if i != 0 {
+				bad.Token = strings.Repeat("z", 32)
+			}
+			if i != 1 {
+				bad.ReadKey = bytes.Repeat([]byte("y"), 32)
+			}
+			if i != 2 {
+				bad.PublisherKey = bytes.Repeat([]byte("w"), 32)
+			}
+			_, err := api.StartQualification(t.Context(), bad)
+			require.ErrorIs(t, err, q.ErrInvalid)
+			require.Nil(t, api.qualificationRead)
 		}
 	}
 }

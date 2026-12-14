@@ -6,8 +6,10 @@ package v2
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"net/http"
+	"slices"
 	"sync"
 
 	"github.com/prometheus/common/model"
@@ -70,7 +72,10 @@ func (r *QualificationRuntime) guard(ctx context.Context, next http.Handler) htt
 // StartQualification is startup-only, on a new API before any requests. Never
 // initialize a missing volume or let two authorities control a receiver.
 func (api *API) StartQualification(ctx context.Context, c QualificationConfig) (*QualificationRuntime, error) {
-	if ctx.Err() != nil || api.qualificationRead != nil || api.persistence != nil || api.actionOwner != nil || len(api.persistenceKey) != 0 {
+	if ctx.Err() != nil || api.qualificationRead != nil || api.persistence != nil || len(api.persistenceKey) != 0 {
+		return nil, q.ErrInvalid
+	}
+	if api.actionCredentials.incomplete || (api.actionOwner != nil && c.Submit != nil) {
 		return nil, q.ErrInvalid
 	}
 	keys := [][]byte{[]byte(c.Token), c.PublisherKey, c.ReadKey}
@@ -82,7 +87,8 @@ func (api *API) StartQualification(ctx context.Context, c QualificationConfig) (
 		reserved = append(reserved, key)
 	}
 	for _, key := range keys {
-		if len(key) < 32 || len(key) > 256 || !bytes.Equal(key, bytes.TrimSpace(key)) {
+		if len(key) < 32 || len(key) > 256 || !bytes.Equal(key, bytes.TrimSpace(key)) ||
+			slices.Contains(api.actionCredentials.digests, sha256.Sum256(key)) {
 			return nil, q.ErrInvalid
 		}
 		for _, other := range reserved {
@@ -125,7 +131,7 @@ func (api *API) StartQualification(ctx context.Context, c QualificationConfig) (
 	r := &QualificationRuntime{store: s, done: make(chan struct{})}
 	r.Intake = r.guard(ctx, receiver)
 	r.Publication = r.guard(ctx, publisher)
-	r.Scoped = r.guard(ctx, api.scopedPageRoutes(http.NotFoundHandler(), bytes.Clone(c.ReadKey)))
+	r.Scoped = r.guard(ctx, api.scopedPageReader(http.NotFoundHandler(), bytes.Clone(c.ReadKey), true))
 	ready = true
 	go func() {
 		defer close(r.done)
