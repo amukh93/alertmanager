@@ -116,7 +116,7 @@ func TestQualificationConstructor(t *testing.T) {
 
 func TestProjectionReceipt(t *testing.T) {
 	key := bytes.Repeat([]byte("d"), 32)
-	for _, mode := range []string{"show", "skip", "retire", "missing", "duplicate", "wrong-kind", "unknown", "bad-proof", "bad-receipt", "failed"} {
+	for _, mode := range []string{"show", "skip", "retire", "missing", "duplicate", "duplicate-proof", "clear-show", "wrong-kind", "unknown", "bad-proof", "bad-receipt", "failed"} {
 		t.Run(mode, func(t *testing.T) {
 			group := []q.Delivery{{ID: "fire"}}
 			decision := "show"
@@ -125,6 +125,9 @@ func TestProjectionReceipt(t *testing.T) {
 			}
 			if mode == "retire" {
 				decision = "retire"
+				group[0].Clear = true
+			}
+			if mode == "clear-show" {
 				group[0].Clear = true
 			}
 			if mode == "wrong-kind" {
@@ -149,6 +152,9 @@ func TestProjectionReceipt(t *testing.T) {
 				if mode != "missing" {
 					h.Set(qualificationHeader+"Decision", decision)
 					h.Set(qualificationHeader+"Projection", proof)
+				}
+				if mode == "duplicate-proof" {
+					h.Add(qualificationHeader+"Projection", proof)
 				}
 				if mode == "duplicate" {
 					h.Add(qualificationHeader+"Decision", decision)
