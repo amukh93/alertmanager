@@ -56,7 +56,15 @@ type sample struct {
 	vm    VMAlert
 }
 
+func (r *Receiver) bound(a model.Alert) bool {
+	return string(a.Labels["alertgroup"]) == r.group && a.Labels["type"] == "vmalert"
+}
+
 func (r *Receiver) decode(body io.Reader, now time.Time) ([]sample, error) {
+	return r.decodeBatch(body, now, false)
+}
+
+func (r *Receiver) decodeBatch(body io.Reader, now time.Time, shared bool) ([]sample, error) {
 	raw, err := io.ReadAll(io.LimitReader(body, (4<<20)+1))
 	if err != nil || len(raw) > 4<<20 {
 		return nil, ErrInvalid
@@ -81,10 +89,14 @@ func (r *Receiver) decode(body io.Reader, now time.Time) ([]sample, error) {
 				delete(a.Labels, k)
 			}
 		}
-		if alert.Validate(&a) != nil || a.Labels["alertname"] == "" || string(a.Labels["alertgroup"]) != r.group || a.Labels["type"] != "vmalert" || a.StartsAt.Unix() <= 0 || a.StartsAt.After(now) || a.EndsAt.IsZero() || a.EndsAt.After(now.Add(24*time.Hour)) {
+		bound := r.bound(a)
+		if alert.Validate(&a) != nil || a.Labels["alertname"] == "" || a.StartsAt.Unix() <= 0 || a.StartsAt.After(now) || a.EndsAt.IsZero() {
 			return nil, ErrInvalid
 		}
-		if a.EndsAt.After(now) && a.EndsAt.Sub(now) < 30*time.Second {
+		if !bound && !shared || bound && a.EndsAt.After(now.Add(24*time.Hour)) {
+			return nil, ErrInvalid
+		}
+		if bound && a.EndsAt.After(now) && a.EndsAt.Sub(now) < 30*time.Second {
 			return nil, ErrStale
 		}
 		labels := a.Labels
@@ -98,6 +110,10 @@ func (r *Receiver) decode(body io.Reader, now time.Time) ([]sample, error) {
 			return nil, ErrInvalid
 		}
 		seen[key] = true
+		if !bound {
+			batch = append(batch, sample{alert: a})
+			continue
+		}
 		payload, err := json.Marshal(a)
 		if err != nil || len(payload) > 128<<10 {
 			return nil, ErrInvalid
@@ -107,7 +123,17 @@ func (r *Receiver) decode(body io.Reader, now time.Time) ([]sample, error) {
 	return batch, nil
 }
 
+// SharedNotifier is only for a trusted VMAlert sender serving several groups.
+// Only the bound group and type may participate in a wait.
+func (r *ManagedReceiver) SharedNotifier() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { r.receiver.serve(w, req, true) })
+}
+
 func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	r.serve(w, req, false)
+}
+
+func (r *Receiver) serve(w http.ResponseWriter, req *http.Request, shared bool) {
 	now := r.now()
 	auth := sha256.Sum256([]byte(req.Header.Get("Authorization")))
 	if req.TLS == nil || len(req.Header.Values("Authorization")) != 1 || subtle.ConstantTimeCompare(auth[:], r.credential[:]) != 1 {
@@ -118,7 +144,7 @@ func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	batch, err := r.decode(req.Body, now)
+	batch, err := r.decodeBatch(req.Body, now, shared)
 	if errors.Is(err, ErrStale) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
@@ -131,6 +157,14 @@ func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	defer r.mu.Unlock()
 	status := http.StatusOK
 	for _, item := range batch {
+		// Keep ordering across mixed batches. Never turn a queued firing into a clear.
+		if shared && !r.bound(item.alert) {
+			end := item.alert.EndsAt
+			if (end.After(now) && !end.After(r.now())) || r.submit(req.Context(), item.alert) != nil {
+				status = http.StatusServiceUnavailable
+			}
+			continue
+		}
 		if err := r.receive(req.Context(), item, now); err != nil {
 			status = http.StatusServiceUnavailable
 		}

@@ -418,3 +418,80 @@ func TestReleasedAlertsDoNotConsumeWaitSlots(t *testing.T) {
 	require.Equal(t, clear, sent[6])
 	require.Empty(t, s.rows(t))
 }
+
+func TestSharedNotifier(t *testing.T) {
+	s, _, now := fixture(t)
+	token := strings.Repeat("v", 32)
+	var sent []model.Alert
+	var fail bool
+	r, err := NewReceiver(s, "site", "producer", "infra", token, func(_ context.Context, a model.Alert) error {
+		if fail {
+			return ErrDelivery
+		}
+		sent = append(sent, a)
+		return nil
+	})
+	require.NoError(t, err)
+	r.now = func() time.Time { return now }
+	require.NoError(t, r.Publish(1, TypeSettings{Included: []string{"vmalert"}}, []config.PersistenceRule{{ID: "1777bf37-9333-4d2b-96fc-731c346470b5", Name: "cpu", DurationSeconds: 60, Matchers: []config.ManagedInhibitionMatcher{{Label: "alertname", Operator: "=", Value: "cpu"}}}}))
+	now = now.Add(time.Second)
+	shared := (&ManagedReceiver{receiver: r}).SharedNotifier()
+	post := func(handler http.Handler, scheme, auth string, batch ...model.Alert) int {
+		raw, err := json.Marshal(batch)
+		require.NoError(t, err)
+		req := httptest.NewRequest("POST", scheme+"://vm/api/v2/alerts", bytes.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer "+auth)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		return w.Code
+	}
+	send := func(batch ...model.Alert) int { return post(shared, "https", token, batch...) }
+	item := func(group, kind string) model.Alert {
+		return model.Alert{Labels: model.LabelSet{"alertname": "cpu", "alertgroup": model.LabelValue(group), "type": model.LabelValue(kind)}, StartsAt: now, EndsAt: now.Add(time.Minute)}
+	}
+	held, other, missing, excluded := item("infra", "vmalert"), item("other", "vmalert"), item("infra", ""), item("infra", "webhook")
+	other.EndsAt = now.Add(2 * time.Second)
+	other.Annotations = model.LabelSet{"__oscar_managed_lifecycle": "discard"}
+	require.Equal(t, 401, post(shared, "http", token, other))
+	require.Equal(t, 401, post(shared, "https", "bad", other))
+	require.Equal(t, 400, post(r, "https", token, other))
+	require.Equal(t, 400, send(other, held, model.Alert{}))
+	require.Equal(t, 400, send(other, other))
+	require.Empty(t, sent)
+	require.Empty(t, s.rows(t))
+	require.Equal(t, 200, send(other, held, missing, excluded))
+	require.Len(t, sent, 3)
+	require.Empty(t, sent[0].Annotations)
+	require.True(t, sent[0].EndsAt.Equal(other.EndsAt))
+	require.NotContains(t, sent[1].Labels, model.LabelName("type"))
+	require.Equal(t, excluded.Labels, sent[2].Labels)
+	require.Len(t, s.rows(t), 1)
+	require.Empty(t, r.ordinary)
+	r.capacity = 0
+	fail = true
+	require.Equal(t, 503, send(other))
+	fail = false
+	require.Equal(t, 200, send(other))
+	require.Len(t, sent, 4)
+	ticks := 0
+	r.now = func() time.Time {
+		ticks++
+		if ticks == 1 {
+			return now
+		}
+		return now.Add(3 * time.Second)
+	}
+	require.Equal(t, 503, send(other))
+	require.Len(t, sent, 4)
+	r.now = func() time.Time { return now }
+	now = now.Add(time.Second)
+	held.EndsAt = now
+	other.EndsAt = now
+	require.Equal(t, 200, send(held, other))
+	require.Len(t, sent, 5)
+	require.True(t, sent[4].EndsAt.Equal(now))
+	require.Empty(t, r.ordinary)
+	r.policy.Store(nil)
+	require.Equal(t, 503, send(held, other))
+	require.Len(t, sent, 6)
+}

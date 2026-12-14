@@ -23,6 +23,8 @@ import (
 // independently verifies the binding, fences previous owners and supplies
 // credentials. By default all submissions enter ordinary native v2 intake.
 type QualificationConfig struct {
+	// SharedNotifier preserves ordinary delivery for unbound VMAlert groups and types.
+	SharedNotifier        bool
 	Path                  string
 	Limit                 int
 	Expected              q.Receipt
@@ -129,7 +131,11 @@ func (api *API) StartQualification(ctx context.Context, c QualificationConfig) (
 		return nil, err
 	}
 	r := &QualificationRuntime{store: s, done: make(chan struct{})}
-	r.Intake = r.guard(ctx, receiver)
+	var intake http.Handler = receiver
+	if c.SharedNotifier {
+		intake = receiver.SharedNotifier()
+	}
+	r.Intake = r.guard(ctx, intake)
 	r.Publication = r.guard(ctx, publisher)
 	r.Scoped = r.guard(ctx, api.scopedPageReader(http.NotFoundHandler(), bytes.Clone(c.ReadKey), true))
 	ready = true

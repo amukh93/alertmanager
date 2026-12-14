@@ -359,3 +359,29 @@ func TestAppQualificationWithOperator(t *testing.T) {
 		require.NoError(t, a.Stop(t.Context()))
 	}
 }
+
+func TestAppQualificationSharedNotifier(t *testing.T) {
+	c := qualificationFixture(t)
+	c.SharedNotifier = true
+	opts := testOptions(t)
+	opts.Qualification = c
+	var provider *mem.Alerts
+	opts.ProbeHandler = func(p *mem.Alerts) http.Handler { provider = p; return http.NotFoundHandler() }
+	a, err := New(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = a.Stop(context.Background()) })
+	require.NoError(t, a.Start())
+	h, ok := a.QualificationHandlers()
+	require.True(t, ok)
+	now := time.Now().UTC()
+	ordinary := model.Alert{Labels: model.LabelSet{"alertgroup": "oscar-housekeeping", "alertname": "OscarHousekeepingCleanupFailed"}, StartsAt: now, EndsAt: now.Add(time.Hour)}
+	require.Equal(t, 200, qualificationPost(h.Intake, c.Token, ordinary))
+	stored, err := provider.Get(ordinary.Fingerprint())
+	require.NoError(t, err)
+	require.True(t, stored.StartsAt.Equal(now))
+	ordinary.EndsAt = time.Now().UTC()
+	require.Equal(t, 200, qualificationPost(h.Intake, c.Token, ordinary))
+	stored, err = provider.Get(ordinary.Fingerprint())
+	require.NoError(t, err)
+	require.True(t, stored.Resolved())
+}
