@@ -818,10 +818,10 @@ func (s *Store) group(tx *bolt.Tx, k, v []byte) ([]Delivery, error) {
 // Outbox rotates across resources. The soft command limit may be exceeded by
 // one to keep a known firing and its clear together.
 func (s *Store) Outbox(limit int) ([]Delivery, error) {
-	return s.outbox(limit, 1024, &s.inspectionCursor)
+	return s.outbox(limit, 1024, &s.inspectionCursor, nil)
 }
 
-func (s *Store) outbox(limit, scanLimit int, position *[]byte) ([]Delivery, error) {
+func (s *Store) outbox(limit, scanLimit int, position *[]byte, retries retrySchedule) ([]Delivery, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -835,6 +835,7 @@ func (s *Store) outbox(limit, scanLimit int, position *[]byte) ([]Delivery, erro
 	err := s.db.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket(queue)
 		c := b.Cursor()
+		now := time.Now()
 		k, v := c.Seek(*position)
 		if k != nil && bytes.Equal(k, *position) {
 			k, v = c.Next()
@@ -848,7 +849,7 @@ func (s *Store) outbox(limit, scanLimit int, position *[]byte) ([]Delivery, erro
 			group, err := s.group(tx, k, v)
 			if err != nil {
 				diagnostic = err
-			} else {
+			} else if len(group) > 0 && !retries.waiting(group[len(group)-1].ID, now) {
 				result = append(result, group...)
 			}
 			if len(result) >= limit {

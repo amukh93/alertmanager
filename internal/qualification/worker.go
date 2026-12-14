@@ -51,8 +51,9 @@ func (s *Store) Run(ctx context.Context, accept Accept, diagnostics chan<- error
 			}
 		})
 	}()
+	retries := make(retrySchedule)
 	everySecond(ctx, func() {
-		if err := s.deliver(ctx, accept); err != nil {
+		if err := s.deliverBatch(ctx, accept, retries); err != nil {
 			report(ErrDelivery)
 		}
 	})
@@ -78,8 +79,35 @@ func everySecond(ctx context.Context, fn func()) {
 	}
 }
 
-func (s *Store) deliver(ctx context.Context, accept Accept) error {
-	commands, err := s.outbox(16, 32, &s.deliveryCursor)
+// A single worker owns these hints. Losing one only permits an earlier retry.
+// Key by the final immutable command ID so a newly appended clear bypasses a
+// firing timeout. No failed command is retired here.
+type retrySchedule map[string]time.Time
+
+func (r retrySchedule) deferRetry(id string, now time.Time) {
+	if len(r) >= 128 {
+		var oldest string
+		for key, until := range r {
+			if oldest == "" || until.Before(r[oldest]) {
+				oldest = key
+			}
+		}
+		delete(r, oldest)
+	}
+	r[id] = now.Add(5 * time.Second)
+}
+
+func (r retrySchedule) waiting(id string, now time.Time) bool {
+	until, ok := r[id]
+	if ok && !now.Before(until) {
+		delete(r, id)
+		return false
+	}
+	return ok
+}
+
+func (s *Store) deliverBatch(ctx context.Context, accept Accept, retries retrySchedule) error {
+	commands, err := s.outbox(16, 32, &s.deliveryCursor, retries)
 	for len(commands) > 0 {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -96,14 +124,21 @@ func (s *Store) deliver(ctx context.Context, accept Accept) error {
 		}
 		attempt, cancel := context.WithTimeout(ctx, 2*time.Second)
 		receipt, failure := accept(attempt, group)
-		live := attempt.Err() == nil
+		attemptErr := attempt.Err()
 		cancel()
-		if failure != nil || !live || !slices.Equal(receipt, ids) {
+		if errors.Is(failure, context.DeadlineExceeded) || attemptErr == context.DeadlineExceeded {
+			retries.deferRetry(ids[n-1], time.Now())
+		}
+		if failure != nil || attemptErr != nil || !slices.Equal(receipt, ids) {
 			err = ErrDelivery
 			continue
 		}
 		if failure = s.ackGroup(ctx, ids); failure != nil {
 			err = ErrDelivery
+		} else {
+			for _, id := range ids {
+				delete(retries, id)
+			}
 		}
 	}
 	return err
