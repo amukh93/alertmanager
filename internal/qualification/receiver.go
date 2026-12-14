@@ -56,14 +56,8 @@ type sample struct {
 	vm    VMAlert
 }
 
-func waitValidity(end, now time.Time) error {
-	if end.After(now.Add(24 * time.Hour)) {
-		return ErrInvalid
-	}
-	if end.After(now) && end.Sub(now) < 30*time.Second {
-		return ErrStale
-	}
-	return nil
+func shortWaitValidity(end, now time.Time) bool {
+	return end.After(now) && end.Sub(now) < 30*time.Second
 }
 
 func (r *Receiver) bound(a model.Alert) bool {
@@ -103,13 +97,11 @@ func (r *Receiver) decodeBatch(body io.Reader, now time.Time, shared bool) ([]sa
 		if alert.Validate(&a) != nil || a.Labels["alertname"] == "" || a.StartsAt.Unix() <= 0 || a.StartsAt.After(now) || a.EndsAt.IsZero() {
 			return nil, ErrInvalid
 		}
-		if !shared && !bound {
+		if (!shared && !bound) || (bound && a.EndsAt.After(now.Add(24*time.Hour))) {
 			return nil, ErrInvalid
 		}
-		if !shared {
-			if err := waitValidity(a.EndsAt, now); err != nil {
-				return nil, err
-			}
+		if !shared && shortWaitValidity(a.EndsAt, now) {
+			return nil, ErrStale
 		}
 		labels := a.Labels
 		data, err := json.Marshal(labels)
@@ -178,7 +170,7 @@ func (r *Receiver) serve(w http.ResponseWriter, req *http.Request, shared bool) 
 			continue
 		}
 		// One stale bound member cannot suppress an unrelated ordinary firing.
-		if shared && waitValidity(item.alert.EndsAt, now) != nil {
+		if shared && shortWaitValidity(item.alert.EndsAt, now) {
 			status = http.StatusServiceUnavailable
 			continue
 		}

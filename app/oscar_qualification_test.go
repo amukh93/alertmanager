@@ -375,12 +375,29 @@ func TestAppQualificationSharedNotifier(t *testing.T) {
 	require.True(t, ok)
 	now := time.Now().UTC()
 	ordinary := model.Alert{Labels: model.LabelSet{"alertgroup": "oscar-housekeeping", "alertname": "OscarHousekeepingCleanupFailed"}, StartsAt: now, EndsAt: now.Add(time.Hour)}
-	require.Equal(t, 200, qualificationPost(h.Intake, c.Token, ordinary))
+	held := model.Alert{Labels: model.LabelSet{"alertgroup": "infra", "type": "vmalert", "alertname": "cpu"}, StartsAt: now, EndsAt: now.Add(time.Hour)}
+	post := func() {
+		raw, err := json.Marshal([]model.Alert{ordinary, held})
+		require.NoError(t, err)
+		req := httptest.NewRequest("POST", "https://private/api/v2/alerts", bytes.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer "+c.Token)
+		w := httptest.NewRecorder()
+		h.Intake.ServeHTTP(w, req)
+		require.Equal(t, 200, w.Code)
+		_, err = provider.Get(held.Fingerprint())
+		require.Error(t, err)
+	}
+	private := httptest.NewTLSServer(h.Scoped)
+	defer private.Close()
+	post()
+	require.Contains(t, qualificationPage(t, private.Client(), private.URL, c.ReadKey, 200), `"pending"`)
 	stored, err := provider.Get(ordinary.Fingerprint())
 	require.NoError(t, err)
 	require.True(t, stored.StartsAt.Equal(now))
 	ordinary.EndsAt = time.Now().UTC()
-	require.Equal(t, 200, qualificationPost(h.Intake, c.Token, ordinary))
+	held.EndsAt = ordinary.EndsAt
+	post()
+	require.NotContains(t, qualificationPage(t, private.Client(), private.URL, c.ReadKey, 200), `"pending"`)
 	stored, err = provider.Get(ordinary.Fingerprint())
 	require.NoError(t, err)
 	require.True(t, stored.Resolved())

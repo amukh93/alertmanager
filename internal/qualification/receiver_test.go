@@ -482,8 +482,9 @@ func TestSharedNotifier(t *testing.T) {
 	tooLong := item("infra", "vmalert")
 	tooLong.EndsAt = now.Add(25 * time.Hour)
 	other.EndsAt = now.Add(2 * time.Second)
-	require.Equal(t, 503, send(tooLong, other))
-	require.Len(t, sent, 1)
+	require.Equal(t, 400, send(tooLong, other))
+	require.Equal(t, 400, send(other, tooLong))
+	require.Empty(t, sent)
 	require.Empty(t, s.rows(t))
 	sent = nil
 	held = item("infra", "vmalert")
