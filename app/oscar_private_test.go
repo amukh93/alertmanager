@@ -166,3 +166,13 @@ func TestAppQualificationPrivateFailure(t *testing.T) {
 	defer cancel()
 	require.ErrorContains(t, a.serveLoop(ctx), "HTTP listener failed")
 }
+
+func TestAppQualificationTLSRedaction(t *testing.T) {
+	c, _ := privateFixture(t)
+	data := pem.EncodeToMemory(&pem.Block{Type: "SYNTHETIC SENTINEL", Bytes: []byte("test")})
+	require.NoError(t, os.WriteFile(c.CertFile, data, 0600))
+	err := new(App).setupQualificationListener(c)
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "SYNTHETIC SENTINEL")
+	require.EqualError(t, err, "qualification TLS certificate or key unavailable or invalid")
+}

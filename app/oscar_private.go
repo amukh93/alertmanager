@@ -36,7 +36,7 @@ func (a *App) setupQualificationListener(c *QualificationListener) error {
 	}
 	pair, err := tls.LoadX509KeyPair(c.CertFile, c.KeyFile)
 	if err != nil {
-		return err
+		return errors.New("qualification TLS certificate or key unavailable or invalid")
 	}
 	listener, err := net.Listen("tcp", c.Address)
 	if err != nil {
