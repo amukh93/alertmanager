@@ -35,11 +35,12 @@ type Receiver struct {
 	submit                 Submit
 	now                    func() time.Time
 
-	mu        sync.Mutex
-	policy    atomic.Pointer[compiledPolicy]
-	pins      map[Key]leasePin
-	nextSweep time.Time
-	ordinary  map[Key]ordinaryStart
+	mu             sync.Mutex
+	policy         atomic.Pointer[compiledPolicy]
+	pins           map[Key]leasePin
+	nextSweep      time.Time
+	retiredThrough time.Time
+	ordinary       map[Key]ordinaryStart
 }
 
 // leasePin keeps a released occurrence on ordinary intake even if unrelated
@@ -162,6 +163,13 @@ func (r *Receiver) receive(ctx context.Context, item sample, now time.Time) erro
 	if !now.Before(r.nextSweep) {
 		for k, v := range r.pins {
 			if !v.end.After(now) {
+				// A late renewal or clear still belongs to ordinary intake.
+				// Advance only through the retired source start, never to
+				// wall time or the end of the sender lease. Existing waits
+				// continue under their own pinned policy.
+				if v.start.After(r.retiredThrough) {
+					r.retiredThrough = v.start
+				}
 				delete(r.pins, k)
 			}
 		}
@@ -194,7 +202,7 @@ func (r *Receiver) receive(ctx context.Context, item sample, now time.Time) erro
 		return r.submit(ctx, item.alert)
 	}
 	var p Policy
-	if current.enabled && a.StartsAt.After(current.since) && (!known || a.StartsAt.After(old.start)) {
+	if current.enabled && a.StartsAt.After(current.since) && a.StartsAt.After(r.retiredThrough) && (!known || a.StartsAt.After(old.start)) {
 		p = current.rules.Select(source, item.alert.Labels)
 	}
 	hint, bound := r.store.vmBound.Load(item.key)

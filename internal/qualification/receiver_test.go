@@ -382,5 +382,17 @@ func TestReleasedAlertsDoNotConsumeWaitSlots(t *testing.T) {
 	}
 	require.Len(t, sent, 5)
 	require.Equal(t, model.LabelValue("b"), sent[4].Labels["instance"])
+	now = now.Add(6 * time.Minute)
+	send("a", first)
+	require.Len(t, sent, 6)
+	clear := sent[4]
+	clear.EndsAt = now
+	raw, err := json.Marshal([]model.Alert{clear})
+	require.NoError(t, err)
+	items, err := r.decode(bytes.NewReader(raw), now)
+	require.NoError(t, err)
+	require.NoError(t, r.receive(t.Context(), items[0], now))
+	require.Len(t, sent, 7)
+	require.Equal(t, clear, sent[6])
 	require.Empty(t, s.rows(t))
 }
