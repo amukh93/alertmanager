@@ -187,11 +187,15 @@ receivers:
 	ordinary := sample("ordinary", "parent")
 	muted := sample("ordinary", "silent")
 	controlTarget := sample("control-inhibit", "target")
+	admitted := map[string]time.Time{}
 	release := time.Now()
 	for _, a := range held {
+		admitted[fp(a)] = time.Now()
 		a.EndsAt = a.EndsAt.Add(time.Minute)
 		post(a)
 	}
+	admitted[fp(ordinary)] = time.Now()
+	admitted[fp(muted)] = admitted[fp(ordinary)]
 	public(ordinary, muted, controlTarget)
 	require.Eventually(t, func() bool {
 		return len(find("held", "parent", "firing")) > 0 && len(find("ordinary", "parent", "firing")) > 0 && len(find("join", "member", "firing")) > 0
@@ -298,6 +302,10 @@ receivers:
 	for _, p := range snapshot() {
 		for _, a := range p.Alerts {
 			got[a.Fingerprint+"/"+a.Status]++
+			require.True(t, a.StartsAt.Equal(start), "changed source time for %s", a.Fingerprint)
+			if earliest, ok := admitted[a.Fingerprint]; ok {
+				require.False(t, p.at.Before(earliest), "early delivery for %s", a.Fingerprint)
+			}
 			if a.Status == "resolved" {
 				require.Contains(t, clearAt, a.Fingerprint)
 				require.False(t, p.at.Before(clearAt[a.Fingerprint]))
