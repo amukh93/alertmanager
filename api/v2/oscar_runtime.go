@@ -24,6 +24,7 @@ type QualificationConfig struct {
 	Token                 string
 	PublisherKey, ReadKey []byte
 	Submit                q.Submit
+	Renew                 q.Renew
 	Accept                q.Accept
 	Diagnostics           chan<- error
 }
@@ -67,7 +68,7 @@ func (r *QualificationRuntime) guard(ctx context.Context, next http.Handler) htt
 // StartQualification is startup-only, on a new API before any requests. Never
 // initialize a missing volume or let two authorities control a receiver.
 func (api *API) StartQualification(ctx context.Context, c QualificationConfig) (*QualificationRuntime, error) {
-	if ctx.Err() != nil || c.Submit == nil || c.Accept == nil || api.qualificationRead != nil || api.persistence != nil || api.actionOwner != nil || len(api.persistenceKey) != 0 {
+	if ctx.Err() != nil || c.Submit == nil || c.Renew == nil || c.Accept == nil || api.qualificationRead != nil || api.persistence != nil || api.actionOwner != nil || len(api.persistenceKey) != 0 {
 		return nil, q.ErrInvalid
 	}
 	keys := [][]byte{[]byte(c.Token), c.PublisherKey, c.ReadKey}
@@ -102,7 +103,7 @@ func (api *API) StartQualification(ctx context.Context, c QualificationConfig) (
 	if err = s.Diagnostics(); err != nil {
 		return nil, err
 	}
-	receiver, err := q.Attach(s, c.Expected, c.Ceiling, c.Token, c.Submit)
+	receiver, err := q.Attach(s, c.Expected, c.Ceiling, c.Token, c.Submit, c.Renew)
 	if err != nil {
 		return nil, err
 	}

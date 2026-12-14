@@ -32,7 +32,7 @@ func TestPairedDelivery(t *testing.T) {
 	receiver, err := Attach(s, zero, "true", token, func(context.Context, model.Alert) error {
 		t.Fatal("wait reached ordinary path")
 		return nil
-	})
+	}, rejectRenewal)
 	require.NoError(t, err)
 	receiver.receiver.now = func() time.Time { return now }
 	rules := []config.PersistenceRule{{ID: "1777bf37-9333-4d2b-96fc-731c346470b5", Name: "cpu", DurationSeconds: 60, Matchers: []config.ManagedInhibitionMatcher{{Label: "alertname", Operator: "=", Value: "cpu"}}}}

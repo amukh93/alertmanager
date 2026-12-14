@@ -22,9 +22,15 @@ import (
 	"github.com/prometheus/alertmanager/alert"
 )
 
-// Submit receives ordinary alerts and accepted live renewals only. It must
+// Submit receives ordinary alerts only. It must
 // preserve per-resource ordering and tolerate retries after partial success.
 type Submit func(context.Context, model.Alert) error
+
+// Renew updates only a known, authorized, open projection for this trusted
+// resource and occurrence. It must respect cancellation, tolerate retries,
+// and atomically ignore older lease ends even after a receiver restart.
+// Never create a firing, submit ordinary traffic or reopen an episode here.
+type Renew func(context.Context, Key, uint64, model.Alert) error
 
 // Receiver belongs to one dedicated direct VMAlert scrape notifier. Mount
 // only on its private TLS route with a unique random producer credential.
@@ -33,6 +39,7 @@ type Receiver struct {
 	scope, producer, group string
 	credential             [32]byte
 	submit                 Submit
+	renew                  Renew
 	now                    func() time.Time
 
 	mu       sync.Mutex
@@ -46,11 +53,11 @@ type ordinaryStart struct {
 	cleared bool
 }
 
-func newReceiver(store *Store, scope, producer, group, token string, submit Submit) (*Receiver, error) {
-	if store == nil || submit == nil || !(Key{scope, producer, group}).valid() || len(token) < 32 || strings.ContainsAny(token, " \t\r\n") {
+func newReceiver(store *Store, scope, producer, group, token string, submit Submit, renew Renew) (*Receiver, error) {
+	if store == nil || submit == nil || renew == nil || !(Key{scope, producer, group}).valid() || len(token) < 32 || strings.ContainsAny(token, " \t\r\n") {
 		return nil, ErrInvalid
 	}
-	return &Receiver{store: store, scope: scope, producer: producer, group: group, credential: sha256.Sum256([]byte("Bearer " + token)), submit: submit, now: time.Now, ordinary: make(map[Key]ordinaryStart)}, nil
+	return &Receiver{store: store, scope: scope, producer: producer, group: group, credential: sha256.Sum256([]byte("Bearer " + token)), submit: submit, renew: renew, now: time.Now, ordinary: make(map[Key]ordinaryStart)}, nil
 }
 
 type sample struct {
@@ -135,6 +142,9 @@ func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 }
 
 func (r *Receiver) receive(ctx context.Context, item sample, now time.Time) error {
+	if item.vm.EndsAt.After(now) && !item.vm.EndsAt.After(r.now()) {
+		return ErrStale
+	}
 	source := Source{Type: "vmalert", VerifiedScrape: true}
 	a := item.vm
 	current := r.policy.Load()
@@ -166,7 +176,10 @@ func (r *Receiver) receive(ctx context.Context, item sample, now time.Time) erro
 		return r.submit(ctx, item.alert)
 	case Accepted:
 		if a.EndsAt.After(now) {
-			return r.submit(ctx, item.alert)
+			if !a.EndsAt.After(r.now()) {
+				return ErrStale
+			}
+			return r.renew(ctx, item.key, uint64(a.StartsAt.UnixNano()), item.alert)
 		}
 	}
 	return nil

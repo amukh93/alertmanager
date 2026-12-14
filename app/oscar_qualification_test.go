@@ -33,13 +33,14 @@ import (
 func qualificationFixture(t *testing.T) *api.QualificationConfig {
 	t.Helper()
 	c := &api.QualificationConfig{Path: filepath.Join(t.TempDir(), "waits"), Limit: 100, Ceiling: "true", Token: strings.Repeat("x", 32), PublisherKey: bytes.Repeat([]byte("p"), 32), ReadKey: bytes.Repeat([]byte("r"), 32),
+		Renew:  func(context.Context, q.Key, uint64, model.Alert) error { return q.ErrInvalid },
 		Submit: func(context.Context, model.Alert) error { return q.ErrInvalid }, Accept: func(context.Context, []q.Delivery) ([]string, error) { return nil, q.ErrDelivery }}
 	s, err := q.Open(c.Path, true, c.Limit)
 	require.NoError(t, err)
 	defer s.Close()
 	receipt, err := s.InitializePublication(q.Binding{Scope: "site", Producer: "vm", Group: "infra"})
 	require.NoError(t, err)
-	r, err := q.Attach(s, receipt, c.Ceiling, c.Token, c.Submit)
+	r, err := q.Attach(s, receipt, c.Ceiling, c.Token, c.Submit, c.Renew)
 	require.NoError(t, err)
 	c.Expected, err = r.Apply(0, uuid.NewString(), q.Selection{Excluded: []string{"snmp", "smtp", "webhook"}, Included: []string{"vmalert"}, Rules: []config.PersistenceRule{{ID: "1777bf37-9333-4d2b-96fc-731c346470b5", Name: "cpu", DurationSeconds: 3, Matchers: []config.ManagedInhibitionMatcher{{Label: "alertname", Operator: "=", Value: "cpu"}}}}})
 	require.NoError(t, err)

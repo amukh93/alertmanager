@@ -30,6 +30,9 @@ func TestReceiver(t *testing.T) {
 	now := n
 	token := strings.Repeat("a", 32)
 	var sent []model.Alert
+	var renewed []model.Alert
+	var fire Delivery
+	var lease time.Time
 	var fail bool
 	build := func(db *Store) *Receiver {
 		r, err := NewReceiver(db, "site", "producer", "infra", token, func(_ context.Context, a model.Alert) error {
@@ -37,6 +40,18 @@ func TestReceiver(t *testing.T) {
 				return ErrCapacity
 			}
 			sent = append(sent, a)
+			return nil
+		}, func(ctx context.Context, k Key, occurrence uint64, a model.Alert) error {
+			require.NoError(t, ctx.Err())
+			require.Equal(t, fire.Key, k)
+			require.Equal(t, fire.Occurrence, occurrence)
+			renewed = append(renewed, a)
+			if fail {
+				return ErrCapacity
+			}
+			if a.EndsAt.After(lease) {
+				lease = a.EndsAt
+			}
 			return nil
 		})
 		require.NoError(t, err)
@@ -97,24 +112,53 @@ func TestReceiver(t *testing.T) {
 	require.Equal(t, 200, post(token, c))
 	require.Len(t, db.deliveries(t), 1)
 	require.Len(t, sent, 2)
-	require.NoError(t, db.Ack(db.deliveries(t)[0].ID))
+	fire = db.deliveries(t)[0]
+	require.NoError(t, db.Ack(fire.ID))
+	db = restart(t, db, now)
+	r = build(db)
+	require.NoError(t, r.Publish(3, TypeSettings{}, []config.PersistenceRule{}))
+	c.EndsAt = c.EndsAt.Add(time.Minute)
+	// A live refresh that expires behind the lock must not become a clear.
+	arrival := now
+	r.now = func() time.Time { previous := arrival; arrival = c.EndsAt; return previous }
+	require.Equal(t, 503, post(token, c))
+	require.Empty(t, renewed)
+	require.Empty(t, db.deliveries(t))
+	r.now = func() time.Time { return now }
+	fail = true
+	require.Equal(t, 503, post(token, c))
+	shorter := c
+	shorter.EndsAt = c.EndsAt.Add(-time.Second)
+	require.Equal(t, 200, post(token, shorter))
+	fail = false
+	require.Equal(t, 200, post(token, c))
+	older := c
 	c.EndsAt = c.EndsAt.Add(time.Minute)
 	require.Equal(t, 200, post(token, c))
-	require.Len(t, sent, 3)
+	require.Equal(t, 200, post(token, older))
+	require.Equal(t, []model.Alert{older, older, c}, renewed)
+	require.Empty(t, db.deliveries(t))
+	db = restart(t, db, now)
+	r = build(db)
+	require.NoError(t, r.Publish(4, TypeSettings{}, []config.PersistenceRule{}))
+	require.Equal(t, 200, post(token, older))
+	require.Equal(t, c.EndsAt, lease)
+	calls := len(renewed)
 	c.EndsAt = now
 	require.Equal(t, 200, post(token, c))
 	require.True(t, db.deliveries(t)[0].Clear)
-	require.Len(t, sent, 3)
+	require.Len(t, renewed, calls)
+	require.Len(t, sent, 2)
 	require.NoError(t, db.Close())
 	require.Equal(t, 200, post(token, sample("ordinary")))
-	require.Len(t, sent, 4)
+	require.Len(t, sent, 3)
 	// The receiver can rotate its ordinary cache without depending on storage.
 	old := sample("old")
 	require.Equal(t, 200, post(token, old))
 	for i := 0; i <= db.limit; i++ {
 		require.Equal(t, 200, post(token, sample(strings.Repeat("x", i+1))))
 	}
-	require.NoError(t, r.Publish(3, settings, rules))
+	require.NoError(t, r.Publish(5, settings, rules))
 	require.Equal(t, 200, post(token, old))
 	count := len(sent)
 	clearOld := old
@@ -192,7 +236,7 @@ func TestReceiverTLSProvider(t *testing.T) {
 		stored := alert.New(a, time.Now(), false)
 		stored.EndTimeSource = alert.EndTimeSourceSender
 		return alerts.Put(ctx, stored)
-	})
+	}, rejectRenewal)
 	require.NoError(t, err)
 	now := time.Now()
 	r.now = func() time.Time { return now }
@@ -245,4 +289,23 @@ func (r *Receiver) Publish(revision int64, settings TypeSettings, rules []config
 	}
 	r.policy.Store(next)
 	return nil
+}
+
+func rejectRenewal(context.Context, Key, uint64, model.Alert) error { return ErrInvalid }
+
+// An expired replay and a clear can be wire-identical. Enrollment must
+// exclude producers capable of replaying old raises after their lease.
+func TestVMAlertExpiredReplayAmbiguity(t *testing.T) {
+	s, _, now := fixture(t)
+	token := strings.Repeat("x", 32)
+	r, err := NewReceiver(s, "site", "producer", "infra", token, func(context.Context, model.Alert) error { return ErrInvalid }, rejectRenewal)
+	require.NoError(t, err)
+	a := model.Alert{Labels: model.LabelSet{"type": "vmalert", "alertname": "cpu", "alertgroup": "infra"}, StartsAt: now, EndsAt: now.Add(time.Minute)}
+	raw, err := json.Marshal([]model.Alert{a})
+	require.NoError(t, err)
+	live, err := r.decode(bytes.NewReader(raw), now)
+	require.NoError(t, err)
+	expired, err := r.decode(bytes.NewReader(raw), a.EndsAt)
+	require.NoError(t, err)
+	require.Equal(t, live, expired)
 }

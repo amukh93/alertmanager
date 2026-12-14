@@ -56,6 +56,7 @@ func trialConfig(t *testing.T) QualificationConfig {
 	require.NoError(t, s.Close())
 	return QualificationConfig{Path: path, Limit: 100, Expected: receipt, Ceiling: "true", Token: strings.Repeat("x", 32),
 		PublisherKey: bytes.Repeat([]byte("p"), 32), ReadKey: []byte(scopeTestKey),
+		Renew:  func(context.Context, q.Key, uint64, model.Alert) error { return q.ErrInvalid },
 		Submit: func(context.Context, model.Alert) error { return nil },
 		Accept: func(context.Context, []q.Delivery) ([]string, error) { return nil, q.ErrDelivery }}
 }
@@ -68,6 +69,7 @@ func TestQualificationStartup(t *testing.T) {
 		func(x *QualificationConfig) { x.Expected.Scope = "wrong" },
 		func(x *QualificationConfig) { x.Path += ".missing" },
 		func(x *QualificationConfig) { x.Accept = nil },
+		func(x *QualificationConfig) { x.Renew = nil },
 		func(x *QualificationConfig) { x.ReadKey = nil },
 	} {
 		bad := c

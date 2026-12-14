@@ -267,7 +267,7 @@ func TestLiveInvalidStartup(t *testing.T) {
 	s, _, _ := fixture(t)
 	_, err := s.InitializePublication(Binding{})
 	require.ErrorIs(t, err, ErrInvalid)
-	_, err = Attach(s, Receipt{}, "true", "bad", nil)
+	_, err = Attach(s, Receipt{}, "true", "bad", nil, nil)
 	require.ErrorIs(t, err, ErrInvalid)
 	_, _, err = prepare(Binding{"s", "vm", "g"}, 1, "", scopeSelection())
 	require.ErrorIs(t, err, ErrInvalid)
