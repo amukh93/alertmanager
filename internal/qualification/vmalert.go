@@ -112,7 +112,10 @@ func (s *Store) observeVM(tx *bolt.Tx, r *Row, e Event, p Policy, now time.Time,
 	if !e.Clear && (e.Sequence <= max(r.Sequence, r.Watermark) || now.Before(r.FirstSeen)) {
 		return ErrStale
 	}
-	if e.Clear && (e.ValidUntil.Equal(r.ValidUntil) || uint64(e.ValidUntil.UnixNano()) == r.Watermark) {
+	// For an accepted occurrence the direct sender must never retry an
+	// expired raise. A real clear can coincide with any earlier lease end.
+	// Dropping it on timestamp equality would strand the accepted episode.
+	if r.State != Accepted && e.Clear && (e.ValidUntil.Equal(r.ValidUntil) || uint64(e.ValidUntil.UnixNano()) == r.Watermark) {
 		return ErrStale
 	}
 	if r.State == Discarded && r.Expired {

@@ -112,6 +112,7 @@ func TestReceiver(t *testing.T) {
 	require.Equal(t, 200, post(token, c))
 	require.Len(t, db.deliveries(t), 1)
 	require.Len(t, sent, 2)
+	originalEnd := c.EndsAt
 	fire = db.deliveries(t)[0]
 	require.NoError(t, db.Ack(fire.ID))
 	db = restart(t, db, now)
@@ -158,7 +159,13 @@ func TestReceiver(t *testing.T) {
 	require.Equal(t, 200, post(token, older))
 	require.Equal(t, c.EndsAt, lease)
 	calls := len(renewed)
+	// A real clear can coincide with the original lease end. Its payload
+	// can be identical to a stale replay, even after a longer renewal.
+	now = originalEnd
 	c.EndsAt = now
+	clearPayload, err := json.Marshal(c)
+	require.NoError(t, err)
+	require.JSONEq(t, string(fire.Payload), string(clearPayload))
 	require.Equal(t, 200, post(token, c))
 	require.True(t, db.deliveries(t)[0].Clear)
 	require.Len(t, renewed, calls)
@@ -306,20 +313,3 @@ func (r *Receiver) Publish(revision int64, settings TypeSettings, rules []config
 }
 
 func rejectRenewal(context.Context, Key, uint64, model.Alert) error { return ErrInvalid }
-
-// An expired replay and a clear can be wire-identical. Enrollment must
-// exclude producers capable of replaying old raises after their lease.
-func TestVMAlertExpiredReplayAmbiguity(t *testing.T) {
-	s, _, now := fixture(t)
-	token := strings.Repeat("x", 32)
-	r, err := NewReceiver(s, "site", "producer", "infra", token, func(context.Context, model.Alert) error { return ErrInvalid }, rejectRenewal)
-	require.NoError(t, err)
-	a := model.Alert{Labels: model.LabelSet{"type": "vmalert", "alertname": "cpu", "alertgroup": "infra"}, StartsAt: now, EndsAt: now.Add(time.Minute)}
-	raw, err := json.Marshal([]model.Alert{a})
-	require.NoError(t, err)
-	live, err := r.decode(bytes.NewReader(raw), now)
-	require.NoError(t, err)
-	expired, err := r.decode(bytes.NewReader(raw), a.EndsAt)
-	require.NoError(t, err)
-	require.Equal(t, live, expired)
-}
