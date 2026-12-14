@@ -26,7 +26,8 @@ import (
 
 func enrollmentFixture(t *testing.T) (string, string, startupPins) {
 	t.Helper()
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
 	dir, data := filepath.Join(root, "config"), filepath.Join(root, "data")
 	require.NoError(t, os.Mkdir(dir, 0700))
 	require.NoError(t, os.MkdirAll(filepath.Join(data, "qualification"), 0700))
@@ -100,19 +101,49 @@ func TestEnrollmentRecovery(t *testing.T) {
 
 func TestEnrollmentCLI(t *testing.T) {
 	dir, data, _ := enrollmentFixture(t)
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-	defer cancel()
-	run := func(args ...string) bool {
-		cmd := exec.CommandContext(ctx, "go", append([]string{"run", ".", "--storage.path=" + data, "--cluster.listen-address="}, args...)...)
+	binary := filepath.Join(t.TempDir(), "alertmanager")
+	output, err := exec.CommandContext(t.Context(), "go", "build", "-o", binary, ".").CombinedOutput()
+	require.NoError(t, err, "%s", output)
+	run := func(want string, args ...string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, binary, append([]string{"--storage.path=" + data, "--cluster.listen-address=", "--oscar.initialize-qualification"}, args...)...)
 		cmd.Env = append(os.Environ(), "NATIVE_QUALIFICATION_ALLOWED=false")
-		return cmd.Run() == nil
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, ctx.Err())
+		if want == "" {
+			require.NoError(t, err)
+			require.Empty(t, out)
+			return
+		}
+		var exit *exec.ExitError
+		require.ErrorAs(t, err, &exit)
+		require.Equal(t, 1, exit.ExitCode())
+		require.Equal(t, want+"\n", string(out))
 	}
-	require.False(t, run("--oscar.initialize-qualification", "--oscar.qualification-dir="+dir, "--oscar.persistence-key-file=legacy"))
-	require.False(t, run("--oscar.initialize-qualification", "--oscar.qualification-dir="))
-	require.True(t, run("--oscar.initialize-qualification", "--oscar.qualification-dir="+dir))
-	require.False(t, run("--oscar.initialize-qualification", "--oscar.qualification-dir="+dir))
-	require.False(t, run("--oscar.initialize-qualification"))
-	require.NoError(t, ctx.Err())
+	const refused = "qualification requires an explicit directory, single owner and no legacy persistence"
+	flag := "--oscar.qualification-dir=" + dir
+	run(refused, flag, "--oscar.persistence-key-file=legacy")
+	run(refused, "--oscar.qualification-dir=")
+	run(refused)
+	run("", flag)
+	run("qualification initialization refused: verify the empty volume, disabled ceiling and baseline pin", flag)
+}
+
+func TestEnrollmentAncestor(t *testing.T) {
+	dir, data, _ := enrollmentFixture(t)
+	alias := filepath.Join(t.TempDir(), "alias")
+	require.NoError(t, os.Symlink(filepath.Dir(dir), alias))
+	altDir, altData := filepath.Join(alias, "config"), filepath.Join(alias, "data")
+	require.Error(t, initializeWaits(altDir, data, "false"))
+	require.Error(t, initializeWaits(dir, altData, "false"))
+	require.NoFileExists(t, filepath.Join(data, "qualification", "waits.db"))
+	require.NoError(t, initializeWaits(dir, data, "false"))
+	_, err := startupReceipt(altDir, data)
+	require.Error(t, err)
+	_, err = startupReceipt(dir, altData)
+	require.Error(t, err)
 }
 
 func TestEnrollmentRefusals(t *testing.T) {
@@ -131,10 +162,12 @@ func TestEnrollmentRefusals(t *testing.T) {
 	wrong.Confirmed.Digest = strings.Repeat("a", 64)
 	writePins(t, dir, wrong)
 	require.Error(t, initializeWaits(dir, data, "false"))
+	require.NoFileExists(t, db)
 	writePins(t, dir, pins)
 	require.NoError(t, os.Rename(path, path+".bak"))
 	require.NoError(t, os.Symlink(path+".bak", path))
 	require.Error(t, initializeWaits(dir, data, "false"))
+	require.NoFileExists(t, db)
 	require.NoError(t, os.Remove(path))
 	writePins(t, dir, pins)
 	require.NoError(t, os.WriteFile(db, nil, 0600))

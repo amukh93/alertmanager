@@ -61,7 +61,7 @@ func readPins(dir, data string) (startupPins, error) {
 	if err != nil {
 		return pins, err
 	}
-	if cfg == storage || strings.HasPrefix(cfg, storage+"/") || strings.HasPrefix(storage, cfg+"/") {
+	if cfg != dir || storage != data || cfg == storage || strings.HasPrefix(cfg, storage+"/") || strings.HasPrefix(storage, cfg+"/") {
 		return pins, q.ErrInvalid
 	}
 	raw, err := enrollmentFile(dir, "expected.json", 48<<10)
