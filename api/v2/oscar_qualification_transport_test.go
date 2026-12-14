@@ -113,3 +113,72 @@ func TestQualificationConstructor(t *testing.T) {
 	require.ErrorIs(t, err, q.ErrDelivery)
 	require.Equal(t, 1, count)
 }
+
+func TestProjectionReceipt(t *testing.T) {
+	key := bytes.Repeat([]byte("d"), 32)
+	for _, mode := range []string{"show", "skip", "retire", "missing", "duplicate", "wrong-kind", "unknown", "bad-proof", "bad-receipt", "failed"} {
+		t.Run(mode, func(t *testing.T) {
+			group := []q.Delivery{{ID: "fire"}}
+			decision := "show"
+			if mode == "skip" {
+				decision = "skip"
+			}
+			if mode == "retire" {
+				decision = "retire"
+				group[0].Clear = true
+			}
+			if mode == "wrong-kind" {
+				decision = "retire"
+			}
+			if mode == "unknown" {
+				decision = "other"
+			}
+			client := &http.Client{Transport: ownerTransport(func(req *http.Request) (*http.Response, error) {
+				body := []byte(`["fire"]`)
+				sig := req.Header.Get(qualificationHeader + "Signature")
+				proof := qualificationMAC(key, "oscar-projection-v1", sig, qualificationDigest(body), decision)
+				receipt := qualificationMAC(key, "oscar-receipt-v1", sig, qualificationDigest(body))
+				if mode == "bad-proof" {
+					proof = receipt
+				}
+				if mode == "bad-receipt" {
+					receipt = proof
+				}
+				h := http.Header{}
+				h.Set(qualificationHeader+"Receipt", receipt)
+				if mode != "missing" {
+					h.Set(qualificationHeader+"Decision", decision)
+					h.Set(qualificationHeader+"Projection", proof)
+				}
+				if mode == "duplicate" {
+					h.Add(qualificationHeader+"Decision", decision)
+				}
+				return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(bytes.NewReader(body))}, nil
+			})}
+			calls := 0
+			accept := projectingAcceptor(client, "http", key, func(ctx context.Context, d q.Delivery, action string) error {
+				calls++
+				require.Equal(t, group[0], d)
+				require.Equal(t, decision, action)
+				if mode == "failed" {
+					return q.ErrDelivery
+				}
+				return nil
+			})
+			ids, err := accept(t.Context(), group)
+			if mode == "show" || mode == "skip" || mode == "retire" {
+				require.NoError(t, err)
+				require.Equal(t, []string{"fire"}, ids)
+				require.Equal(t, 1, calls)
+				return
+			}
+			require.ErrorIs(t, err, q.ErrDelivery)
+			require.Empty(t, ids)
+			if mode == "failed" {
+				require.Equal(t, 1, calls)
+			} else {
+				require.Zero(t, calls)
+			}
+		})
+	}
+}

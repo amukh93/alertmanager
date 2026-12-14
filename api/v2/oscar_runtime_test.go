@@ -119,7 +119,18 @@ func TestWholeAlertTrial(t *testing.T) {
 		ordinary.Add(1)
 		return nil
 	}
-	accept := qualificationAcceptor(client, "http", bytes.Repeat([]byte("d"), 32))
+	var shown, retired atomic.Int32
+	accept := projectingAcceptor(client, "http", bytes.Repeat([]byte("d"), 32), func(_ context.Context, d q.Delivery, decision string) error {
+		switch decision {
+		case "show":
+			shown.Add(1)
+		case "retire":
+			retired.Add(1)
+		default:
+			return q.ErrInvalid
+		}
+		return nil
+	})
 	c.Accept = func(ctx context.Context, group []q.Delivery) ([]string, error) {
 		ids, err := accept(ctx, group)
 		if err == nil {
@@ -224,10 +235,14 @@ func TestWholeAlertTrial(t *testing.T) {
 	}
 	require.Eventually(t, func() bool { return drained(1) }, 8*time.Second, 20*time.Millisecond)
 	check("retried")
+	require.EqualValues(t, 1, shown.Load())
+	require.Zero(t, retired.Load())
 	long.EndsAt = time.Now().UTC()
 	post(long)
 	require.Eventually(t, func() bool { return drained(2) }, 6*time.Second, 20*time.Millisecond)
 	check("resolved")
+	require.EqualValues(t, 1, shown.Load())
+	require.EqualValues(t, 1, retired.Load())
 	require.Empty(t, page("blue").Records)
 	require.EqualValues(t, 1, ordinary.Load())
 }

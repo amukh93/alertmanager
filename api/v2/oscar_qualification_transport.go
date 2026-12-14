@@ -35,6 +35,23 @@ func NewQualificationAcceptor(scheme, caFile, keyFile string) (q.Accept, error) 
 	return qualificationAcceptor(client.http, client.scheme, []byte(client.token)), nil
 }
 
+// Projection applies a signed decision to the exact supplied occurrence.
+// Implementations must be idempotent, fence older episodes and check lease
+// expiry on show. A decision never authorizes ordinary dispatch.
+type Projection func(context.Context, q.Delivery, string) error
+
+// NewProjectingAcceptor requires durable signed decisions on every response.
+func NewProjectingAcceptor(scheme, caFile, keyFile string, project Projection) (q.Accept, error) {
+	if project == nil {
+		return nil, q.ErrInvalid
+	}
+	client, err := newManagedClient(scheme, caFile, keyFile)
+	if err != nil {
+		return nil, err
+	}
+	return projectingAcceptor(client.http, client.scheme, []byte(client.token), project), nil
+}
+
 func qualificationMAC(key []byte, fields ...string) string {
 	mac := hmac.New(sha256.New, key)
 	mac.Write([]byte(strings.Join(fields, "\n")))
@@ -47,6 +64,10 @@ func qualificationDigest(raw []byte) string {
 }
 
 func qualificationAcceptor(client *http.Client, scheme string, key []byte) q.Accept {
+	return projectingAcceptor(client, scheme, key, nil)
+}
+
+func projectingAcceptor(client *http.Client, scheme string, key []byte, project Projection) q.Accept {
 	return func(ctx context.Context, group []q.Delivery) ([]string, error) {
 		if len(group) < 1 || len(group) > 2 {
 			return nil, q.ErrInvalid
@@ -90,6 +111,22 @@ func qualificationAcceptor(client *http.Client, scheme string, key []byte) q.Acc
 		}
 		if json.Unmarshal(body, &ids) != nil || !slices.Equal(ids, wanted) || ctx.Err() != nil {
 			return nil, q.ErrDelivery
+		}
+		if project != nil {
+			decisions := resp.Header.Values(qualificationHeader + "Decision")
+			proofs := resp.Header.Values(qualificationHeader + "Projection")
+			if len(decisions) != 1 || len(proofs) != 1 {
+				return nil, q.ErrDelivery
+			}
+			decision := decisions[0]
+			last := group[len(group)-1]
+			if (last.Clear && decision != "retire") || (!last.Clear && decision != "show" && decision != "skip") {
+				return nil, q.ErrDelivery
+			}
+			mac := qualificationMAC(key, "oscar-projection-v1", signature, qualificationDigest(body), decision)
+			if !hmac.Equal([]byte(proofs[0]), []byte(mac)) || project(ctx, last, decision) != nil || ctx.Err() != nil {
+				return nil, q.ErrDelivery
+			}
 		}
 		return ids, nil
 	}
