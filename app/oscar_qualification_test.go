@@ -102,6 +102,7 @@ func TestAppQualificationRestart(t *testing.T) {
 		waitHealthy(t, a.Addr())
 		h, ok := a.QualificationHandlers()
 		require.True(t, ok)
+		checkPublication(t, a, h.Publication, c)
 		private := httptest.NewTLSServer(h.Scoped)
 		t.Cleanup(private.Close)
 		return a, h, private
@@ -168,7 +169,7 @@ func TestAppQualificationEnrollment(t *testing.T) {
 		opts.Qualification = c
 		change(&opts)
 		_, err := New(opts)
-		require.Error(t, err)
+		require.ErrorContains(t, err, "qualification")
 	}
 	c.Path += ".absent"
 	bad := newQualificationApp(t, c)
@@ -260,4 +261,51 @@ func TestAppQualificationRun(t *testing.T) {
 	s, err = q.OpenPinned(c.Path, c.Limit, c.Expected)
 	require.NoError(t, err)
 	require.NoError(t, s.Close())
+}
+
+func checkPublication(t *testing.T, a *App, handler http.Handler, c *api.QualificationConfig) {
+	t.Helper()
+	const path = "/api/v2/internal/whole-publication"
+	const header = "X-Oscar-Publication"
+	raw, err := json.Marshal(struct {
+		Operation         string
+		Expected          q.Receipt
+		RequestID, Digest string
+		Selection         *q.Selection
+	}{Operation: "status", Expected: q.Receipt{Binding: c.Expected.Binding}})
+	require.NoError(t, err)
+	sign := func(domain, prefix string, data []byte) string {
+		mac := hmac.New(sha256.New, c.PublisherKey)
+		fmt.Fprintf(mac, "whole-v1 POST %s %s\n%s\n", path, domain, prefix)
+		mac.Write(data)
+		return hex.EncodeToString(mac.Sum(nil))
+	}
+	private := httptest.NewTLSServer(handler)
+	defer private.Close()
+	prefix := fmt.Sprintf("%d.%s", time.Now().Unix(), strings.ReplaceAll(uuid.NewString(), "-", ""))
+	proof := prefix + "." + sign("request", prefix, raw)
+	for _, url := range []string{private.URL, "http://" + a.Addr()} {
+		req, err := http.NewRequest("POST", url+path, bytes.NewReader(raw))
+		require.NoError(t, err)
+		req.Header.Set(header, proof)
+		res, err := private.Client().Do(req)
+		require.NoError(t, err)
+		body, err := io.ReadAll(res.Body)
+		res.Body.Close()
+		require.NoError(t, err)
+		if url != private.URL {
+			require.Equal(t, 404, res.StatusCode)
+			require.Empty(t, res.Header.Get(header))
+			continue
+		}
+		require.Equal(t, 200, res.StatusCode)
+		require.Equal(t, sign("response", proof, body), res.Header.Get(header))
+		var reply struct {
+			Receipt   q.Receipt
+			Operation string
+		}
+		require.NoError(t, json.Unmarshal(body, &reply))
+		require.Equal(t, "status", reply.Operation)
+		require.Equal(t, c.Expected, reply.Receipt)
+	}
 }

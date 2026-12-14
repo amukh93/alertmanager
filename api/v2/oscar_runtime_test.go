@@ -279,3 +279,15 @@ func TestQualificationShutdownDuringIntake(t *testing.T) {
 		require.Equal(t, 503, w.Code)
 	}
 }
+
+func TestQualificationCompletedDrainWins(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for range 64 {
+		for _, result := range []error{nil, q.ErrConflict} {
+			r := &QualificationRuntime{done: make(chan struct{}), err: result}
+			close(r.done)
+			require.ErrorIs(t, r.WaitContext(ctx), result)
+		}
+	}
+}

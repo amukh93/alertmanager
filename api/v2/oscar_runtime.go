@@ -138,6 +138,13 @@ func (r *QualificationRuntime) WaitContext(ctx context.Context) error {
 	case <-r.done:
 		return r.err
 	case <-ctx.Done():
-		return ctx.Err()
+		// HTTP shutdown may already have consumed the shared deadline.
+		// Preserve an available close result, including any storage error.
+		select {
+		case <-r.done:
+			return r.err
+		default:
+			return ctx.Err()
+		}
 	}
 }
