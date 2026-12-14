@@ -92,7 +92,7 @@ func initializeWaits(dir, data, ceiling string) error {
 	defer parent.Close()
 	store, err := q.Open(filepath.Join(path, "waits.db"), true, waitLimit)
 	if err != nil {
-		return err
+		return errors.Join(err, parent.Sync())
 	}
 	receipt, err := store.InitializePublication(pins.Confirmed.Binding)
 	if receipt != pins.Confirmed {

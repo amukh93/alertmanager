@@ -4,6 +4,7 @@
 package qualification
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -127,4 +128,14 @@ func (s *Store) deliveries(t *testing.T) []Delivery {
 	d, err := s.Outbox(10)
 	require.NoError(t, err)
 	return d
+}
+
+func TestFailedCreationPreservesVolume(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "waits.db")
+	// Force verification failure after bucket creation, before installing a publication.
+	_, err := openVerified(path, true, 10, time.Now(), &Receipt{})
+	require.Error(t, err)
+	require.FileExists(t, path)
+	_, err = Open(path, true, 10)
+	require.ErrorIs(t, err, os.ErrExist)
 }

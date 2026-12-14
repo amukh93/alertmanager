@@ -175,17 +175,12 @@ func openVerified(path string, create bool, limit int, now time.Time, expected *
 	if limit <= 0 {
 		return nil, ErrInvalid
 	}
-	initialized := false
+	// Preserve partial creation for inspection. Only a new empty volume may retry.
 	if create {
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 		if err != nil {
 			return nil, err
 		}
-		defer func() {
-			if !initialized {
-				_ = os.Remove(path)
-			}
-		}()
 		if err = f.Close(); err != nil {
 			return nil, err
 		}
@@ -225,7 +220,6 @@ func openVerified(path string, create bool, limit int, now time.Time, expected *
 		_ = db.Close()
 		return nil, err
 	}
-	initialized = true
 	return s, nil
 }
 
