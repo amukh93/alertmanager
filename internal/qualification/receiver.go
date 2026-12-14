@@ -148,6 +148,25 @@ func (r *Receiver) serve(w http.ResponseWriter, req *http.Request, shared bool) 
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	// A launcher probe must not queue behind alert delivery or create an occurrence.
+	if probe := req.Header.Values("X-OSCAR-Qualification-Probe"); len(probe) > 0 {
+		if !shared || len(probe) != 1 || probe[0] != "shared-v1" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		body, err := io.ReadAll(io.LimitReader(req.Body, 3))
+		if err != nil || string(body) != "[]" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if req.Context().Err() != nil || r.policy.Load() == nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("X-OSCAR-Qualification-Ready", "shared-v1")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	batch, err := r.decodeBatch(req.Body, now, shared)
 	if errors.Is(err, ErrStale) {
 		w.WriteHeader(http.StatusServiceUnavailable)

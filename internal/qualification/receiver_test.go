@@ -576,3 +576,45 @@ func TestSharedOrdinaryShortLease(t *testing.T) {
 	require.Equal(t, 200, send("unmatched", now, end))
 	require.Equal(t, 3, calls)
 }
+
+func TestSharedReadiness(t *testing.T) {
+	s, _, _ := fixture(t)
+	zero, err := s.InitializePublication(Binding{"site", "vm", "infra"})
+	require.NoError(t, err)
+	token := strings.Repeat("p", 32)
+	owner, err := Attach(s, zero, "false", token, func(context.Context, model.Alert) error {
+		t.Fatal("readiness dispatched an alert")
+		return nil
+	})
+	require.NoError(t, err)
+	shared := owner.SharedNotifier()
+	probe := func(ctx context.Context, handler http.Handler, auth, body string, values ...string) int {
+		req := httptest.NewRequestWithContext(ctx, "POST", "https://native/api/v2/alerts", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+auth)
+		for _, v := range values {
+			req.Header.Add("X-OSCAR-Qualification-Probe", v)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code == 204 {
+			require.Equal(t, []string{"shared-v1"}, w.Header().Values("X-OSCAR-Qualification-Ready"))
+		} else {
+			require.Empty(t, w.Header().Values("X-OSCAR-Qualification-Ready"))
+		}
+		return w.Code
+	}
+	ctx := t.Context()
+	require.Equal(t, 204, probe(ctx, shared, token, "[]", "shared-v1"))
+	require.Equal(t, 401, probe(ctx, shared, "bad", "[]", "shared-v1"))
+	require.Equal(t, 400, probe(ctx, owner, token, "[]", "shared-v1"))
+	require.Equal(t, 400, probe(ctx, shared, token, "[]"))
+	require.Equal(t, 400, probe(ctx, shared, token, "[]", "shared-v1", "shared-v1"))
+	require.Equal(t, 400, probe(ctx, shared, token, "[] ", "shared-v1"))
+	require.Equal(t, 400, probe(ctx, shared, token, "[]", "unknown"))
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	require.Equal(t, 503, probe(cancelled, shared, token, "[]", "shared-v1"))
+	owner.receiver.policy.Store(nil)
+	require.Equal(t, 503, probe(ctx, shared, token, "[]", "shared-v1"))
+	require.Empty(t, s.rows(t))
+}

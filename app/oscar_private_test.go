@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -31,7 +32,7 @@ func privateFixture(t *testing.T) (*QualificationListener, *http.Client) {
 	require.NoError(t, err)
 	now := time.Now()
 	template := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
-		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}}
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, DNSNames: []string{"qualification-native"}, IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}}
 	der, err := x509.CreateCertificate(rand.Reader, template, template, public, private)
 	require.NoError(t, err)
 	cert, err := x509.ParseCertificate(der)
@@ -180,4 +181,24 @@ func TestAppQualificationTLSRedaction(t *testing.T) {
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), "SYNTHETIC SENTINEL")
 	require.EqualError(t, err, "qualification TLS certificate or key unavailable or invalid")
+}
+
+func TestAppQualificationSender(t *testing.T) {
+	python, script := os.Getenv("OSCAR_SCOPE_PYTHON"), os.Getenv("OSCAR_READINESS_SCRIPT")
+	if python == "" || script == "" {
+		t.Skip("requires paired sender fixture")
+	}
+	listener, _ := privateFixture(t)
+	opts := testOptions(t)
+	opts.Qualification = qualificationFixture(t)
+	opts.Qualification.SharedNotifier = true
+	opts.QualificationListener = listener
+	a, err := New(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = a.Stop(context.Background()) })
+	require.NoError(t, a.Start())
+	_, port, err := net.SplitHostPort(listener.Address)
+	require.NoError(t, err)
+	output, err := exec.CommandContext(t.Context(), python, script, port, listener.CertFile).CombinedOutput()
+	require.NoError(t, err, string(output))
 }
