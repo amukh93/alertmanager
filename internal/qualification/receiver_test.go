@@ -349,3 +349,38 @@ func TestOrdinaryReleaseRejectsUnindexedAccepted(t *testing.T) {
 	require.NoError(t, s.Ack(s.deliveries(t)[0].ID))
 	require.ErrorIs(t, s.CheckOrdinaryRelease(), ErrConflict)
 }
+
+func TestReleasedAlertsDoNotConsumeWaitSlots(t *testing.T) {
+	s, _, now := fixture(t)
+	s.limit = 1
+	var sent []model.Alert
+	r, err := NewReceiver(s, "site", "producer", "infra", strings.Repeat("b", 32), func(_ context.Context, a model.Alert) error { sent = append(sent, a); return nil })
+	require.NoError(t, err)
+	r.now = func() time.Time { return now }
+	rules := []config.PersistenceRule{{ID: "1777bf37-9333-4d2b-96fc-731c346470b5", Name: "cpu", DurationSeconds: 60, Matchers: []config.ManagedInhibitionMatcher{{Label: "alertname", Operator: "=", Value: "cpu"}}}}
+	require.NoError(t, r.Publish(1, TypeSettings{Included: []string{"vmalert"}}, rules))
+	send := func(instance string, start time.Time) {
+		a := model.Alert{Labels: model.LabelSet{"type": "vmalert", "alertgroup": "infra", "alertname": "cpu", "instance": model.LabelValue(instance)}, StartsAt: start, EndsAt: now.Add(5 * time.Minute)}
+		raw, err := json.Marshal([]model.Alert{a})
+		require.NoError(t, err)
+		items, err := r.decode(bytes.NewReader(raw), now)
+		require.NoError(t, err)
+		require.NoError(t, r.receive(t.Context(), items[0], now))
+	}
+	now = now.Add(time.Second)
+	first := now
+	send("a", first)
+	now = now.Add(61 * time.Second)
+	send("a", first)
+	require.Len(t, sent, 1)
+	second := now
+	send("b", second)
+	for range 3 {
+		now = now.Add(21 * time.Second)
+		send("a", first)
+		send("b", second)
+	}
+	require.Len(t, sent, 5)
+	require.Equal(t, model.LabelValue("b"), sent[4].Labels["instance"])
+	require.Empty(t, s.rows(t))
+}

@@ -156,6 +156,17 @@ func (r *Receiver) receive(ctx context.Context, item sample, now time.Time) erro
 	if current == nil {
 		return ErrConflict
 	}
+	// Active ordinary leases do not occupy pending wait slots. Reclaim
+	// expired entries on ingress, at most once per minute. Direct producers
+	// supply an end time no more than 24 hours ahead.
+	if !now.Before(r.nextSweep) {
+		for k, v := range r.pins {
+			if !v.end.After(now) {
+				delete(r.pins, k)
+			}
+		}
+		r.nextSweep = now.Add(time.Minute)
+	}
 	pin, pinned := r.pins[item.key]
 	if pinned && a.StartsAt.Before(pin.start) {
 		return nil
@@ -186,23 +197,8 @@ func (r *Receiver) receive(ctx context.Context, item sample, now time.Time) erro
 	if current.enabled && a.StartsAt.After(current.since) && (!known || a.StartsAt.After(old.start)) {
 		p = current.rules.Select(source, item.alert.Labels)
 	}
-	// Only a live wait can transfer to ordinary processing. Reserve
-	// capacity before transfer so no active lease is evicted under load.
 	hint, bound := r.store.vmBound.Load(item.key)
 	transferring := bound && hint.(time.Time).IsZero() && a.EndsAt.After(now)
-	if transferring && !pinned && len(r.pins) >= r.store.limit {
-		if !now.Before(r.nextSweep) {
-			for k, v := range r.pins {
-				if !v.end.After(now) {
-					delete(r.pins, k)
-				}
-			}
-			r.nextSweep = now.Add(time.Second)
-		}
-		if len(r.pins) >= r.store.limit {
-			return ErrCapacity
-		}
-	}
 	state, err := r.store.observeVMAlertAt(item.key, source, a, p, now, r.now, true)
 	if errors.Is(err, ErrStale) {
 		return nil
