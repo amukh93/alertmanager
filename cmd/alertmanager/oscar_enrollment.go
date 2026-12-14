@@ -42,7 +42,7 @@ func enrollmentFile(dir, name string, limit int64) ([]byte, error) {
 	}
 	if name == "expected.json" {
 		parent, err := os.Lstat(dir)
-		if err != nil || !parent.IsDir() || !((parent.Mode().Perm() == 0700 && info.Mode().Perm() == 0600) || (parent.Mode().Perm() == 0750 && info.Mode().Perm() == 0640)) {
+		if err != nil || !parent.IsDir() || !((parent.Mode() == os.ModeDir|0700 && info.Mode() == 0600) || (parent.Mode() == os.ModeDir|0750 && info.Mode() == 0640)) {
 			return nil, q.ErrInvalid
 		}
 	}

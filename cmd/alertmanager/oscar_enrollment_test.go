@@ -221,16 +221,21 @@ func TestEnrollmentSharedPins(t *testing.T) {
 	require.NoError(t, initializeWaits(dir, data, "false"))
 	_, err := startupReceipt(dir, data)
 	require.NoError(t, err)
-	for _, mode := range []os.FileMode{0600, 0644, 0660} {
-		require.NoError(t, os.Chmod(path, mode))
+	for _, tc := range []struct {
+		path string
+		bad  os.FileMode
+	}{
+		{path, 0600}, {path, 0644}, {path, 0660}, {path, 0640 | os.ModeSetgid},
+		{pins, 0750 | os.ModeSetgid}, {pins, 0750 | os.ModeSticky},
+		{dir, 0770}, {pins, 0770}, {filepath.Join(data, "qualification"), 0770},
+	} {
+		before, err := os.Stat(tc.path)
+		require.NoError(t, err)
+		require.NoError(t, os.Chmod(tc.path, tc.bad))
 		_, err = startupReceipt(dir, data)
 		require.Error(t, err)
-	}
-	require.NoError(t, os.Chmod(path, 0640))
-	for _, bad := range []string{dir, pins, filepath.Join(data, "qualification")} {
-		require.NoError(t, os.Chmod(bad, 0770))
+		require.NoError(t, os.Chmod(tc.path, before.Mode().Perm()))
 		_, err = startupReceipt(dir, data)
-		require.Error(t, err)
-		require.NoError(t, os.Chmod(bad, 0700))
+		require.NoError(t, err)
 	}
 }
