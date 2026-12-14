@@ -331,3 +331,49 @@ func TestRotationPastCoolingWindow(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, left, 32)
 }
+
+// Model a deadline whose cancellation callback has not been scheduled yet.
+type elapsedParent struct {
+	context.Context
+	at time.Time
+}
+
+func (p elapsedParent) Deadline() (time.Time, bool) { return p.at, true }
+
+func TestLateReceiptBeforeCancellation(t *testing.T) {
+	t.Parallel()
+	s, e, n := fixture(t)
+	released(t, s, e, n)
+	id := s.deliveries(t)[0].ID
+	retries := make(retrySchedule)
+	parent := elapsedParent{t.Context(), time.Now().Add(-time.Millisecond)}
+	err := s.deliverBatch(parent, func(ctx context.Context, g []Delivery) ([]string, error) {
+		require.NoError(t, ctx.Err())
+		return []string{g[0].ID}, nil
+	}, retries)
+	require.ErrorIs(t, err, ErrDelivery)
+	require.Contains(t, retries, id)
+	left := s.deliveries(t)
+	require.Len(t, left, 1)
+	require.Equal(t, id, left[0].ID)
+}
+
+func TestRetryAfterSpacing(t *testing.T) {
+	t.Parallel()
+	s, e, n := fixture(t)
+	released(t, s, e, n)
+	id := s.deliveries(t)[0].ID
+	retries := make(retrySchedule)
+	require.ErrorIs(t, s.deliverBatch(t.Context(), func(context.Context, []Delivery) ([]string, error) {
+		return nil, context.DeadlineExceeded
+	}, retries), ErrDelivery)
+	require.Contains(t, retries, id)
+	// Move only the retry hint into the past. The queue retains the original ID.
+	retries[id] = time.Now().Add(-time.Millisecond)
+	require.NoError(t, s.deliverBatch(t.Context(), func(_ context.Context, g []Delivery) ([]string, error) {
+		require.Equal(t, id, g[0].ID)
+		return []string{id}, nil
+	}, retries))
+	require.Empty(t, retries)
+	require.Empty(t, s.deliveries(t))
+}

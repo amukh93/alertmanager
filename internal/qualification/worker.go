@@ -123,11 +123,16 @@ func (s *Store) deliverBatch(ctx context.Context, accept Accept, retries retrySc
 			ids[i] = group[i].ID
 		}
 		attempt, cancel := context.WithTimeout(ctx, 2*time.Second)
+		deadline, _ := attempt.Deadline()
 		receipt, failure := accept(attempt, group)
+		// The cancellation callback may still be waiting to run at expiry.
+		completed := time.Now()
 		attemptErr := attempt.Err()
 		cancel()
-		if errors.Is(failure, context.DeadlineExceeded) || attemptErr == context.DeadlineExceeded {
-			retries.deferRetry(ids[n-1], time.Now())
+		if !completed.Before(deadline) || errors.Is(failure, context.DeadlineExceeded) || attemptErr == context.DeadlineExceeded {
+			retries.deferRetry(ids[n-1], completed)
+			err = ErrDelivery
+			continue
 		}
 		if failure != nil || attemptErr != nil || !slices.Equal(receipt, ids) {
 			err = ErrDelivery
