@@ -40,7 +40,7 @@ func (a *App) setupQualificationListener(c *QualificationListener) error {
 	}
 	listener, err := net.Listen("tcp", c.Address)
 	if err != nil {
-		return err
+		return errors.New("qualification listener bind failed")
 	}
 	a.qualification.listener = listener
 	a.onStop("qualification listener", func() error { _ = listener.Close(); return nil })

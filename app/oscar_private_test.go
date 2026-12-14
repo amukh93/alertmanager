@@ -138,6 +138,11 @@ func TestAppQualificationPrivateSetup(t *testing.T) {
 				wait.Path += ".missing"
 			}
 			a, err := New(opts)
+			if kind == "occupied" {
+				require.Error(t, err)
+				require.NotContains(t, err.Error(), listener.Address)
+				require.ErrorContains(t, err, "qualification listener bind failed")
+			}
 			if kind == "never started" || kind == "missing volume" {
 				require.NoError(t, err)
 				if kind == "missing volume" {
