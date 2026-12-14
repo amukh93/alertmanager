@@ -55,6 +55,13 @@ func TestAppQualificationPrivateTLS(t *testing.T) {
 		checkPublicationURL(t, a, client, url, c)
 		qualificationPage(t, client, url, c.PublisherKey, 401)
 		if iteration == 0 {
+			req, err := http.NewRequest(http.MethodOptions, url, nil)
+			require.NoError(t, err)
+			req.URL.Path = "*"
+			options, err := client.Do(req)
+			require.NoError(t, err)
+			options.Body.Close()
+			require.Equal(t, http.StatusBadRequest, options.StatusCode)
 			now := time.Now().UTC()
 			raw, err := json.Marshal([]model.Alert{{Labels: model.LabelSet{"type": "vmalert", "alertname": "cpu", "alertgroup": "infra"}, StartsAt: now, EndsAt: now.Add(time.Hour)}})
 			require.NoError(t, err)

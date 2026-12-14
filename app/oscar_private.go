@@ -47,10 +47,11 @@ func (a *App) setupQualificationListener(c *QualificationListener) error {
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	server := &http.Server{
-		Handler:           http.HandlerFunc(a.qualification.servePrivate),
-		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{pair}},
-		Protocols:         protocols,
-		ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 15 * time.Second,
+		DisableGeneralOptionsHandler: true,
+		Handler:                      http.HandlerFunc(a.qualification.servePrivate),
+		TLSConfig:                    &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{pair}},
+		Protocols:                    protocols,
+		ReadHeaderTimeout:            3 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 15 * time.Second,
 		MaxHeaderBytes: 16 << 10,
 	}
 	// Public listener addresses remain separate. All servers share one drain.
