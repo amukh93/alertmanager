@@ -79,7 +79,7 @@ func everySecond(ctx context.Context, fn func()) {
 }
 
 func (s *Store) deliver(ctx context.Context, accept Accept) error {
-	commands, err := s.outbox(16, 32)
+	commands, err := s.outbox(16, 32, &s.deliveryCursor)
 	for len(commands) > 0 {
 		if ctx.Err() != nil {
 			return ctx.Err()

@@ -150,7 +150,10 @@ type Store struct {
 	hot    map[Key]Row
 	closed bool
 
-	cursor []byte
+	// Inspection must never choose the next delivery batch. Both positions
+	// are transient and move only under mu.
+	inspectionCursor []byte
+	deliveryCursor   []byte
 }
 
 // Open requires explicit first-use initialization. Reopen never recreates lost state.
@@ -815,10 +818,10 @@ func (s *Store) group(tx *bolt.Tx, k, v []byte) ([]Delivery, error) {
 // Outbox rotates across resources. The soft command limit may be exceeded by
 // one to keep a known firing and its clear together.
 func (s *Store) Outbox(limit int) ([]Delivery, error) {
-	return s.outbox(limit, 1024)
+	return s.outbox(limit, 1024, &s.inspectionCursor)
 }
 
-func (s *Store) outbox(limit, scanLimit int) ([]Delivery, error) {
+func (s *Store) outbox(limit, scanLimit int, position *[]byte) ([]Delivery, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -832,8 +835,8 @@ func (s *Store) outbox(limit, scanLimit int) ([]Delivery, error) {
 	err := s.db.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket(queue)
 		c := b.Cursor()
-		k, v := c.Seek(s.cursor)
-		if k != nil && bytes.Equal(k, s.cursor) {
+		k, v := c.Seek(*position)
+		if k != nil && bytes.Equal(k, *position) {
 			k, v = c.Next()
 		}
 		if k == nil {
@@ -864,7 +867,7 @@ func (s *Store) outbox(limit, scanLimit int) ([]Delivery, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.cursor = next
+	*position = next
 	return result, diagnostic
 }
 

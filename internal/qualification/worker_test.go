@@ -18,7 +18,7 @@ func released(t *testing.T, s *Store, e Event, n time.Time) Release {
 	a := VMAlert{StartsAt: n, EndsAt: n.Add(time.Hour)}
 	_, err := s.ObserveVMAlert(e.Key, vmSource, a, policy(), n)
 	require.NoError(t, err)
-	cmd := Release{Key: e.Key, Occurrence: uint64(n.UnixNano()), Revision: 5, Actor: "admin", Reason: "wrong rule", Request: "r1", Authorized: true}
+	cmd := Release{Key: e.Key, Occurrence: uint64(n.UnixNano()), Revision: 5, Actor: "admin", Reason: "wrong rule", Request: "r1-" + e.Resource, Authorized: true}
 	require.NoError(t, s.Release(cmd, n))
 	return cmd
 }
@@ -172,4 +172,75 @@ func TestWorkerProgressPastRefusals(t *testing.T) {
 		return []string{group[0].ID}, nil
 	}), ErrDelivery)
 	require.Equal(t, 4, successes)
+}
+
+func TestInspectionCannotStarveWorker(t *testing.T) {
+	t.Parallel()
+	s, e, now := fixture(t)
+	s.limit = 32
+	for i := range 32 {
+		e.Resource = string(rune('A' + i))
+		released(t, s, e, now)
+	}
+	blocked := map[string]bool{}
+	require.ErrorIs(t, s.deliver(t.Context(), func(_ context.Context, g []Delivery) ([]string, error) {
+		blocked[g[0].ID] = true
+		return nil, ErrDelivery
+	}), ErrDelivery)
+	require.Len(t, blocked, 16)
+	healthy := map[string]bool{}
+	for range 3 {
+		inspected, err := s.Outbox(16)
+		require.NoError(t, err)
+		require.Len(t, inspected, 16)
+		err = s.deliver(t.Context(), func(_ context.Context, g []Delivery) ([]string, error) {
+			id := g[0].ID
+			if blocked[id] {
+				return nil, ErrDelivery
+			}
+			require.False(t, healthy[id])
+			healthy[id] = true
+			return []string{id}, nil
+		})
+		if err != nil {
+			require.ErrorIs(t, err, ErrDelivery)
+		}
+	}
+	require.Len(t, healthy, 16)
+	left, err := restart(t, s, now.Add(time.Minute)).Outbox(32)
+	require.NoError(t, err)
+	require.Len(t, left, 16)
+	for _, d := range left {
+		require.True(t, blocked[d.ID])
+	}
+}
+
+func TestWorkerTimeoutPreservesOnlyFailedCommand(t *testing.T) {
+	t.Parallel()
+	s, e, now := fixture(t)
+	released(t, s, e, now)
+	e.Resource = "other"
+	released(t, s, e, now)
+	var failed, confirmed string
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	defer cancel()
+	err := s.deliver(ctx, func(attempt context.Context, g []Delivery) ([]string, error) {
+		if failed == "" {
+			failed = g[0].ID
+			<-attempt.Done()
+			require.ErrorIs(t, attempt.Err(), context.DeadlineExceeded)
+			return nil, attempt.Err()
+		}
+		require.NoError(t, attempt.Err())
+		confirmed = g[0].ID
+		return []string{confirmed}, nil
+	})
+	require.ErrorIs(t, err, ErrDelivery)
+	require.NotEmpty(t, confirmed)
+	require.NotEqual(t, confirmed, failed)
+	db := restart(t, s, now.Add(time.Minute))
+	left, err := db.Outbox(2)
+	require.NoError(t, err)
+	require.Len(t, left, 1)
+	require.Equal(t, failed, left[0].ID)
 }
