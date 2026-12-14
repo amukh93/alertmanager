@@ -178,5 +178,14 @@ func TestQualificationStartupActionCredentials(t *testing.T) {
 			require.ErrorIs(t, err, q.ErrInvalid)
 			require.Nil(t, api.qualificationRead)
 		}
+		good := c
+		good.Token = strings.Repeat("z", 32)
+		good.ReadKey = bytes.Repeat([]byte("y"), 32)
+		good.PublisherKey = bytes.Repeat([]byte("w"), 32)
+		ctx, cancel := context.WithCancel(t.Context())
+		runtime, err := api.StartQualification(ctx, good)
+		cancel()
+		require.NoError(t, err)
+		require.NoError(t, runtime.Wait())
 	}
 }

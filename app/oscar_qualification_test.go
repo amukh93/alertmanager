@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/require"
 
@@ -340,16 +341,21 @@ func TestAppQualificationWithOperator(t *testing.T) {
 	key := []byte(strings.Repeat("o", 32))
 	opts.ActionOwner.OperatorKeyFile = filepath.Join(t.TempDir(), "operator")
 	require.NoError(t, os.WriteFile(opts.ActionOwner.OperatorKeyFile, append(key, '\n'), 0600))
-	a, err := New(opts)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = a.Stop(context.Background()) })
-	require.NoError(t, a.Start())
-	h, ok := a.QualificationHandlers()
-	require.True(t, ok)
-	private := httptest.NewTLSServer(h.Scoped)
-	defer private.Close()
-	signedQualificationPage(t, http.DefaultClient, "http://"+a.Addr(), key, 200, 1)
-	qualificationPage(t, http.DefaultClient, "http://"+a.Addr(), key, 400)
-	qualificationPage(t, private.Client(), private.URL, key, 401)
-	qualificationPage(t, private.Client(), private.URL, c.ReadKey, 200)
+	for range 2 {
+		opts.Registerer = prometheus.NewRegistry()
+		a, err := New(opts)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = a.Stop(context.Background()) })
+		require.NoError(t, a.Start())
+		h, ok := a.QualificationHandlers()
+		require.True(t, ok)
+		private := httptest.NewTLSServer(h.Scoped)
+		t.Cleanup(private.Close)
+		signedQualificationPage(t, http.DefaultClient, "http://"+a.Addr(), key, 200, 1)
+		qualificationPage(t, http.DefaultClient, "http://"+a.Addr(), key, 400)
+		qualificationPage(t, private.Client(), private.URL, key, 401)
+		qualificationPage(t, private.Client(), private.URL, c.ReadKey, 200)
+		private.Close()
+		require.NoError(t, a.Stop(t.Context()))
+	}
 }
