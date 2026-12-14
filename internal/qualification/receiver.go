@@ -71,6 +71,14 @@ func (r *Receiver) decode(body io.Reader, now time.Time) ([]sample, error) {
 	batch := make([]sample, 0, len(alerts))
 	seen := make(map[Key]bool)
 	for _, a := range alerts {
+		// Match ordinary v2 intake before both selection and identity hashing.
+		// Reserved metadata must not split a wait across policy revisions.
+		delete(a.Labels, "__oscar_managed_native")
+		delete(a.Labels, "__oscar_managed_lifecycle")
+		delete(a.Annotations, "__oscar_managed_native")
+		delete(a.Annotations, "__oscar_managed_lifecycle")
+		delete(a.Annotations, "__oscar_fingerprint_conversion")
+		delete(a.Annotations, "__oscar_fingerprint_conversion_resolution")
 		for k, v := range a.Labels {
 			if v == "" {
 				delete(a.Labels, k)

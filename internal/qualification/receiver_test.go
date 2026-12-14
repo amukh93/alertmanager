@@ -254,6 +254,18 @@ func TestReceiverTLSProvider(t *testing.T) {
 	require.Error(t, err)
 	require.Len(t, s.rows(t), 1)
 	now = now.Add(time.Second)
+	require.NoError(t, r.Publish(2, TypeSettings{}, []config.PersistenceRule{}))
+	refresh := held
+	refresh.Labels = held.Labels.Clone()
+	refresh.Labels["__oscar_managed_native"] = "reserved"
+	refresh.Labels["__oscar_managed_lifecycle"] = "reserved"
+	refresh.EndsAt = held.EndsAt.Add(time.Minute)
+	send(refresh)
+	_, err = alerts.Get(refresh.Fingerprint())
+	require.Error(t, err)
+	_, err = alerts.Get(held.Fingerprint())
+	require.Error(t, err)
+	require.Len(t, s.rows(t), 1)
 	held.EndsAt = now
 	send(held)
 	require.Empty(t, s.rows(t))
