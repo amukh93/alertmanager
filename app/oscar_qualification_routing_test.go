@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/alertmanager/provider/mem"
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/require"
 )
@@ -55,6 +56,8 @@ func TestAppQualificationRouting(t *testing.T) {
 	t.Cleanup(capture.Close)
 	snapshot := func() []packet { mu.Lock(); defer mu.Unlock(); return append([]packet(nil), deliveries...) }
 	opts := testOptions(t)
+	var provider *mem.Alerts
+	opts.ProbeHandler = func(p *mem.Alerts) http.Handler { provider = p; return http.NotFoundHandler() }
 	opts.ExternalURL = "http://127.0.0.1"
 	opts.Qualification = qualificationFixture(t)
 	opts.SilenceMutationKey = bytes.Repeat([]byte("s"), 32)
@@ -138,8 +141,17 @@ receivers:
 	readyAfter := time.Now().Add(3100 * time.Millisecond)
 	short := sample("short", "pulse")
 	post(short)
+	private := httptest.NewTLSServer(h.Scoped)
+	t.Cleanup(private.Close)
+	page := func() string {
+		return qualificationPage(t, private.Client(), private.URL, opts.Qualification.ReadKey, 200)
+	}
+	require.Contains(t, page(), `"pulse"`)
 	short.EndsAt = time.Now().UTC()
 	post(short)
+	require.NotContains(t, page(), `"pulse"`)
+	_, err = provider.Get(short.Fingerprint())
+	require.Error(t, err)
 	target, seed := sample("inhibit", "target"), sample("join", "seed")
 	ordinarySource := sample("control-inhibit", "source")
 	reverseSource := sample("reverse", "source")
@@ -221,7 +233,9 @@ receivers:
 	late.Labels["instance"] = "late"
 	public(late)
 	waitStatus(func(s map[string]status) bool { return len(s[fp(late)].InhibitedBy) == 1 })
+	clearAt := map[string]time.Time{}
 	for _, a := range []model.Alert{held[0], ordinary} {
+		clearAt[fp(a)] = time.Now()
 		a.EndsAt = time.Now().UTC()
 		if a.Labels["cluster"] == "held" {
 			post(a)
@@ -269,20 +283,26 @@ receivers:
 
 	// Continue checking the entire capture after both suppression transitions.
 	time.Sleep(650 * time.Millisecond)
-	require.Len(t, find("join", "member", "firing"), 1)
-	require.Len(t, find("inhibit", "target", "firing"), 1)
-	for _, cluster := range []string{"held", "ordinary"} {
-		require.Len(t, find(cluster, "silent", "firing"), 1)
-		require.Len(t, find(cluster, "parent", "firing"), 1)
-		require.Len(t, find(cluster, "parent", "resolved"), 1)
-		require.True(t, find(cluster, "parent", "firing")[0].at.Before(find(cluster, "parent", "resolved")[0].at))
+	clearAt[fp(reverseSource)] = reverseClear
+	want := map[string]int{}
+	for _, a := range []model.Alert{seed, seed, target, ordinarySource, reverseSource, ordinary, muted} {
+		want[fp(a)+"/firing"]++
 	}
-	require.Len(t, find("reverse", "target", "firing"), 1)
+	for _, a := range held {
+		want[fp(a)+"/firing"]++
+	}
+	for id := range clearAt {
+		want[id+"/resolved"]++
+	}
+	got := map[string]int{}
 	for _, p := range snapshot() {
 		for _, a := range p.Alerts {
+			got[a.Fingerprint+"/"+a.Status]++
+			if a.Status == "resolved" {
+				require.Contains(t, clearAt, a.Fingerprint)
+				require.False(t, p.at.Before(clearAt[a.Fingerprint]))
+			}
 			switch a.Fingerprint {
-			case fp(short), fp(late), fp(controlTarget):
-				t.Fatalf("unexpected delivery for %s", a.Fingerprint)
 			case fp(held[4]):
 				require.False(t, p.at.Before(reverseClear))
 			case fp(held[1]), fp(muted):
@@ -290,4 +310,5 @@ receivers:
 			}
 		}
 	}
+	require.Equal(t, want, got)
 }
