@@ -156,10 +156,17 @@ func (r *Receiver) receive(ctx context.Context, item sample, now time.Time) erro
 		if a.StartsAt.Equal(old.start) {
 			return r.submitKnown(ctx, item, old, now)
 		}
-	} else if len(r.ordinary) >= r.capacity && a.EndsAt.After(now) {
-		// Reserve space before relinquishing a wait. The receiver mutex
-		// prevents another admission taking this slot during Observe.
-		return ErrCapacity
+	}
+	// New keys cannot displace a live admission. Existing waits have
+	// reserved headroom up to the store's independent pending limit.
+	// A zero hint means a live binding, never a discarded tombstone.
+	full := old == nil && len(r.ordinary) >= r.capacity
+	if full {
+		hint, ok := r.store.vmBound.Load(item.key)
+		full = !ok || !hint.(time.Time).IsZero()
+		if full && a.EndsAt.After(now) {
+			return ErrCapacity
+		}
 	}
 	var p Policy
 	if current.enabled && a.StartsAt.After(current.since) {
@@ -174,7 +181,7 @@ func (r *Receiver) receive(ctx context.Context, item sample, now time.Time) erro
 	}
 	switch state {
 	case Immediate:
-		if old == nil && len(r.ordinary) >= r.capacity {
+		if full {
 			return ErrCapacity
 		}
 		return r.submitKnown(ctx, item, r.remember(item.key, a.StartsAt, a.EndsAt, now), now)
@@ -201,7 +208,7 @@ func (r *Receiver) submitKnown(ctx context.Context, item sample, old *ordinarySt
 	}
 	if !old.cleared {
 		old.cleared = true
-		old.until = now.Add(admissionGrace)
+		old.until = r.now().Add(admissionGrace)
 		heap.Fix(&r.expiry, old.index)
 	}
 	return nil

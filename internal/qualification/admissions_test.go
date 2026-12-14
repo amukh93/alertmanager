@@ -112,3 +112,75 @@ func BenchmarkPrivateRefresh(b *testing.B) {
 		})
 	}
 }
+
+func TestSuccessfulClearGraceStartsAtCompletion(t *testing.T) {
+	s, _, now := fixture(t)
+	start := now.Add(-time.Minute)
+	clears := 0
+	r, err := newReceiver(s, "site", "producer", "infra", strings.Repeat("x", 32), func(_ context.Context, a model.Alert) error {
+		if !a.EndsAt.After(now) {
+			clears++
+			now = now.Add(5 * time.Second)
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	r.now = func() time.Time { return now }
+	rules := []config.PersistenceRule{{ID: "1777bf37-9333-4d2b-96fc-731c346470b5", Name: "cpu", DurationSeconds: 1800, Matchers: []config.ManagedInhibitionMatcher{{Label: "alertname", Operator: "=", Value: "cpu"}}}}
+	require.NoError(t, r.Publish(1, TypeSettings{Included: []string{"vmalert"}}, rules))
+	send := func(at, end time.Time) {
+		a := model.Alert{Labels: model.LabelSet{"type": "vmalert", "alertgroup": "infra", "alertname": "cpu"}, StartsAt: at, EndsAt: end}
+		raw, err := json.Marshal([]model.Alert{a})
+		require.NoError(t, err)
+		items, err := r.decode(bytes.NewReader(raw), now)
+		require.NoError(t, err)
+		require.NoError(t, r.receive(t.Context(), items[0], now))
+	}
+	send(start, now.Add(time.Hour))
+	arrival := now
+	send(start, arrival)
+	deadline := now.Add(admissionGrace)
+	send(now, now.Add(time.Hour))
+	require.Len(t, s.rows(t), 1)
+	now = arrival.Add(admissionGrace + 2*time.Second)
+	send(start, arrival)
+	require.Equal(t, 2, clears)
+	require.Len(t, s.rows(t), 1)
+	require.Len(t, r.expiry, 1)
+	require.Equal(t, deadline, r.expiry[0].until)
+}
+
+func TestHeldReleaseAtOrdinaryCapacity(t *testing.T) {
+	s, _, now := fixture(t)
+	sent := 0
+	r, err := newReceiver(s, "site", "producer", "infra", strings.Repeat("x", 32), func(context.Context, model.Alert) error { sent++; return nil })
+	require.NoError(t, err)
+	r.capacity = 1
+	r.now = func() time.Time { return now }
+	rules := []config.PersistenceRule{{ID: "1777bf37-9333-4d2b-96fc-731c346470b5", Name: "cpu", DurationSeconds: 60, Matchers: []config.ManagedInhibitionMatcher{{Label: "alertname", Operator: "=", Value: "cpu"}}}}
+	require.NoError(t, r.Publish(1, TypeSettings{Included: []string{"vmalert"}}, rules))
+	now = now.Add(time.Second)
+	start := now
+	send := func(name string) error {
+		a := model.Alert{Labels: model.LabelSet{"type": "vmalert", "alertgroup": "infra", "alertname": model.LabelValue(name)}, StartsAt: start, EndsAt: now.Add(time.Hour)}
+		raw, err := json.Marshal([]model.Alert{a})
+		require.NoError(t, err)
+		items, err := r.decode(bytes.NewReader(raw), now)
+		require.NoError(t, err)
+		return r.receive(t.Context(), items[0], now)
+	}
+	require.NoError(t, send("cpu"))
+	require.NoError(t, send("disk"))
+	require.ErrorIs(t, send("other"), ErrCapacity)
+	now = now.Add(30 * time.Second)
+	require.NoError(t, send("cpu"))
+	require.Equal(t, 1, sent)
+	now = now.Add(31 * time.Second)
+	require.NoError(t, send("cpu"))
+	require.Equal(t, 2, sent)
+	require.Len(t, r.ordinary, 2)
+	require.Empty(t, s.rows(t))
+	require.NoError(t, send("cpu"))
+	require.NoError(t, send("disk"))
+	require.ErrorIs(t, send("other"), ErrCapacity)
+}
