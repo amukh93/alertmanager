@@ -4,6 +4,7 @@
 package qualification
 
 import (
+	"container/heap"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -35,31 +36,18 @@ type Receiver struct {
 	submit                 Submit
 	now                    func() time.Time
 
-	mu             sync.Mutex
-	policy         atomic.Pointer[compiledPolicy]
-	pins           map[Key]leasePin
-	nextSweep      time.Time
-	retiredThrough time.Time
-	ordinary       map[Key]ordinaryStart
-}
-
-// leasePin keeps a released occurrence on ordinary intake even if unrelated
-// traffic rotates the short-lived deduplication cache. Never store payloads.
-type leasePin struct {
-	start, end  time.Time
-	clearFailed bool
-}
-
-type ordinaryStart struct {
-	start   time.Time
-	cleared bool
+	mu       sync.Mutex
+	policy   atomic.Pointer[compiledPolicy]
+	ordinary map[Key]*ordinaryStart
+	expiry   expiryHeap
+	capacity int
 }
 
 func newReceiver(store *Store, scope, producer, group, token string, submit Submit) (*Receiver, error) {
 	if store == nil || submit == nil || !(Key{scope, producer, group}).valid() || len(token) < 32 || strings.ContainsAny(token, " \t\r\n") {
 		return nil, ErrInvalid
 	}
-	return &Receiver{store: store, scope: scope, producer: producer, group: group, credential: sha256.Sum256([]byte("Bearer " + token)), submit: submit, now: time.Now, ordinary: make(map[Key]ordinaryStart), pins: make(map[Key]leasePin)}, nil
+	return &Receiver{store: store, scope: scope, producer: producer, group: group, credential: sha256.Sum256([]byte("Bearer " + token)), submit: submit, now: time.Now, ordinary: make(map[Key]*ordinaryStart), capacity: admissionLimit}, nil
 }
 
 type sample struct {
@@ -160,63 +148,23 @@ func (r *Receiver) receive(ctx context.Context, item sample, now time.Time) erro
 	if current == nil {
 		return ErrConflict
 	}
-	// Active ordinary leases do not occupy pending wait slots. Reclaim
-	// expired entries on ingress, at most once per minute. Direct producers
-	// supply an end time no more than 24 hours ahead.
-	if !now.Before(r.nextSweep) {
-		for k, v := range r.pins {
-			if !v.clearFailed && !v.end.After(now) {
-				// A late renewal or clear still belongs to ordinary intake.
-				// Advance only through the retired source start, never to
-				// wall time or the end of the sender lease. Existing waits
-				// continue under their own pinned policy.
-				if v.start.After(r.retiredThrough) {
-					r.retiredThrough = v.start
-				}
-				delete(r.pins, k)
-			}
+	old := r.lookup(item.key, now)
+	if old != nil {
+		if a.StartsAt.Before(old.start) || a.StartsAt.Equal(old.start) && old.cleared && a.EndsAt.After(now) {
+			return nil
 		}
-		r.nextSweep = now.Add(time.Minute)
-	}
-	pin, pinned := r.pins[item.key]
-	if pinned && a.StartsAt.Before(pin.start) {
-		return nil
-	}
-	if pinned && pin.start.Equal(a.StartsAt) {
-		if a.EndsAt.After(pin.end) {
-			r.pins[item.key] = leasePin{start: a.StartsAt, end: a.EndsAt}
+		if a.StartsAt.Equal(old.start) {
+			return r.submitKnown(ctx, item, old, now)
 		}
-		err := r.submit(ctx, item.alert)
-		if !a.EndsAt.After(now) {
-			if err != nil {
-				// Keep this source start eligible for a retry even if the
-				// original lease expires while a newer wait is pending.
-				pin.clearFailed = true
-				r.pins[item.key] = pin
-				return err
-			}
-			delete(r.pins, item.key)
-			r.remember(item.key, ordinaryStart{a.StartsAt, true})
-		}
-		return err
-	}
-	old, known := r.ordinary[item.key]
-	if known && (a.StartsAt.Before(old.start) || a.StartsAt.Equal(old.start) && old.cleared && a.EndsAt.After(now)) {
-		return nil
-	}
-	// A newer wait must not swallow retries for an already admitted alert.
-	if known && a.StartsAt.Equal(old.start) {
-		if !a.EndsAt.After(now) {
-			r.ordinary[item.key] = ordinaryStart{a.StartsAt, true}
-		}
-		return r.submit(ctx, item.alert)
+	} else if len(r.ordinary) >= r.capacity && a.EndsAt.After(now) {
+		// Reserve space before relinquishing a wait. The receiver mutex
+		// prevents another admission taking this slot during Observe.
+		return ErrCapacity
 	}
 	var p Policy
-	if current.enabled && a.StartsAt.After(current.since) && a.StartsAt.After(r.retiredThrough) && (!known || a.StartsAt.After(old.start)) {
+	if current.enabled && a.StartsAt.After(current.since) {
 		p = current.rules.Select(source, item.alert.Labels)
 	}
-	hint, bound := r.store.vmBound.Load(item.key)
-	transferring := bound && hint.(time.Time).IsZero() && a.EndsAt.After(now)
 	state, err := r.store.observeVMAlertAt(item.key, source, a, p, now, r.now, true)
 	if errors.Is(err, ErrStale) {
 		return nil
@@ -226,22 +174,35 @@ func (r *Receiver) receive(ctx context.Context, item sample, now time.Time) erro
 	}
 	switch state {
 	case Immediate:
-		if transferring {
-			delete(r.ordinary, item.key)
-			r.pins[item.key] = leasePin{start: a.StartsAt, end: a.EndsAt}
-		} else {
-			r.remember(item.key, ordinaryStart{a.StartsAt, !a.EndsAt.After(now)})
+		if old == nil && len(r.ordinary) >= r.capacity {
+			return ErrCapacity
 		}
-		return r.submit(ctx, item.alert)
+		return r.submitKnown(ctx, item, r.remember(item.key, a.StartsAt, a.EndsAt, now), now)
 	case Accepted, Qualified:
 		return ErrConflict
 	}
 	return nil
 }
 
-func (r *Receiver) remember(k Key, start ordinaryStart) {
-	if len(r.ordinary) >= r.store.limit {
-		clear(r.ordinary)
+// A retry of a clear must reach ordinary intake even if a newer start is
+// waiting. Only successful clears close an occurrence. Repeated clears
+// and failed retries cannot extend the retention window.
+func (r *Receiver) submitKnown(ctx context.Context, item sample, old *ordinaryStart, now time.Time) error {
+	end := item.vm.EndsAt
+	if end.After(now) {
+		if until := end.Add(admissionGrace); until.After(old.until) {
+			old.until = until
+			heap.Fix(&r.expiry, old.index)
+		}
+		return r.submit(ctx, item.alert)
 	}
-	r.ordinary[k] = start
+	if err := r.submit(ctx, item.alert); err != nil {
+		return err
+	}
+	if !old.cleared {
+		old.cleared = true
+		old.until = now.Add(admissionGrace)
+		heap.Fix(&r.expiry, old.index)
+	}
+	return nil
 }

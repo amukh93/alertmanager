@@ -25,6 +25,16 @@ import (
 )
 
 func TestReceiver(t *testing.T) {
+	for _, retry := range []bool{true, false} {
+		name := "first-late-clear"
+		if retry {
+			name = "retried-late-clear"
+		}
+		t.Run(name, func(t *testing.T) { testReceiver(t, retry) })
+	}
+}
+
+func testReceiver(t *testing.T, retry bool) {
 	t.Parallel()
 	s, _, n := fixture(t)
 	now := n
@@ -125,16 +135,24 @@ func TestReceiver(t *testing.T) {
 	require.NoError(t, r.Publish(3, settings, rules))
 	now = now.Add(time.Second)
 	c.EndsAt = now
-	fail = true
-	require.Equal(t, 503, post(token, c))
-	fail = false
-	now = now.Add(time.Second)
+	if retry {
+		fail = true
+		require.Equal(t, 503, post(token, c))
+		fail = false
+	}
+	if retry {
+		now = now.Add(time.Second)
+	} else {
+		now = now.Add(7 * time.Minute)
+	}
 	next := sample("c")
 	require.Equal(t, 200, post(token, next))
 	require.Len(t, db.rows(t), 1)
 	// Retry the failed clear after the original lease sweep, with a
 	// newer occurrence still waiting under the same labels.
-	now = now.Add(7 * time.Minute)
+	if retry {
+		now = now.Add(7 * time.Minute)
+	}
 	require.Equal(t, 200, post(token, c))
 	require.Len(t, sent, 4)
 	require.Equal(t, c, sent[3])
@@ -143,7 +161,7 @@ func TestReceiver(t *testing.T) {
 	require.NoError(t, r.Publish(4, TypeSettings{}, []config.PersistenceRule{}))
 	require.NoError(t, db.Close())
 	require.Equal(t, 200, post(token, sample("ordinary")))
-	// The receiver can rotate its ordinary cache without depending on storage.
+	// Ordinary traffic stays independent of the wait store.
 	old := sample("old")
 	require.Equal(t, 200, post(token, old))
 	for i := 0; i <= db.limit; i++ {

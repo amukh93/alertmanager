@@ -124,7 +124,7 @@ func TestPublicationRaceAndFence(t *testing.T) {
 	batch, err := r.receiver.decode(bytes.NewReader(raw), now)
 	require.NoError(t, err)
 	for _, start := range []time.Time{now, now.Add(time.Second)} {
-		r.receiver.ordinary[batch[0].key] = ordinaryStart{start, true}
+		r.receiver.remember(batch[0].key, start, a.EndsAt, now).cleared = true
 		req := httptest.NewRequest("POST", "https://receiver/api/v2/alerts", bytes.NewReader(raw))
 		req.Header.Set("Authorization", "Bearer "+strings.Repeat("x", 32))
 		w := httptest.NewRecorder()
