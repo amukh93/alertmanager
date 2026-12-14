@@ -1,0 +1,263 @@
+// Copyright The Prometheus Authors
+// Licensed under the Apache License, Version 2.0.
+
+package app
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/prometheus/common/model"
+	"github.com/stretchr/testify/require"
+
+	"github.com/prometheus/alertmanager/api"
+	"github.com/prometheus/alertmanager/config"
+	q "github.com/prometheus/alertmanager/internal/qualification"
+)
+
+func qualificationFixture(t *testing.T) *api.QualificationConfig {
+	t.Helper()
+	c := &api.QualificationConfig{Path: filepath.Join(t.TempDir(), "waits"), Limit: 100, Ceiling: "true", Token: strings.Repeat("x", 32), PublisherKey: bytes.Repeat([]byte("p"), 32), ReadKey: bytes.Repeat([]byte("r"), 32),
+		Submit: func(context.Context, model.Alert) error { return q.ErrInvalid }, Accept: func(context.Context, []q.Delivery) ([]string, error) { return nil, q.ErrDelivery }}
+	s, err := q.Open(c.Path, true, c.Limit)
+	require.NoError(t, err)
+	defer s.Close()
+	receipt, err := s.InitializePublication(q.Binding{Scope: "site", Producer: "vm", Group: "infra"})
+	require.NoError(t, err)
+	r, err := q.Attach(s, receipt, c.Ceiling, c.Token, c.Submit)
+	require.NoError(t, err)
+	c.Expected, err = r.Apply(0, uuid.NewString(), q.Selection{Excluded: []string{"snmp", "smtp", "webhook"}, Included: []string{"vmalert"}, Rules: []config.PersistenceRule{{ID: "1777bf37-9333-4d2b-96fc-731c346470b5", Name: "cpu", DurationSeconds: 3, Matchers: []config.ManagedInhibitionMatcher{{Label: "alertname", Operator: "=", Value: "cpu"}}}}})
+	require.NoError(t, err)
+	return c
+}
+
+func newQualificationApp(t *testing.T, c *api.QualificationConfig) *App {
+	t.Helper()
+	opts := testOptions(t)
+	opts.Qualification = c
+	a, err := New(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = a.Stop(context.Background()) })
+	return a
+}
+
+func qualificationPost(h http.Handler, token string, alert model.Alert) int {
+	raw, _ := json.Marshal([]model.Alert{alert})
+	req := httptest.NewRequest("POST", "https://private/api/v2/alerts", bytes.NewReader(raw))
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	return w.Code
+}
+
+func qualificationPage(t *testing.T, client *http.Client, url string, key []byte, want int) string {
+	t.Helper()
+	const path = "/api/v2/oscar/alerts/scoped-page"
+	const body = `{"version":2,"scope":{"unrestricted":true,"allow":[],"deny":[]},"query":{}}`
+	req, err := http.NewRequest("POST", url+path, strings.NewReader(body))
+	require.NoError(t, err)
+	stamp := fmt.Sprint(time.Now().Unix())
+	mac := hmac.New(sha256.New, key)
+	fmt.Fprintf(mac, "native-scoped-page-v1\nPOST\n%s\noperator\nv1\n%s\nYWxpY2U\nread:alerts\n%x", path, stamp, sha256.Sum256([]byte(body)))
+	for k, v := range map[string]string{"Sender": "operator", "Key-Id": "v1", "Time": stamp, "Subject": "YWxpY2U", "Grant": "read:alerts", "Signature": hex.EncodeToString(mac.Sum(nil))} {
+		req.Header.Set("X-Oscar-Read-"+k, v)
+	}
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, want, resp.StatusCode, string(data))
+	return string(data)
+}
+
+func TestAppQualificationRestart(t *testing.T) {
+	c := qualificationFixture(t)
+	received := make(chan q.Delivery, 4)
+	c.Accept = func(ctx context.Context, g []q.Delivery) ([]string, error) {
+		received <- g[0]
+		return []string{g[0].ID}, nil
+	}
+	start := func() (*App, QualificationHandlers, *httptest.Server) {
+		a := newQualificationApp(t, c)
+		_, ok := a.QualificationHandlers()
+		require.False(t, ok)
+		require.NoError(t, a.Start())
+		require.NoError(t, a.Start())
+		waitHealthy(t, a.Addr())
+		h, ok := a.QualificationHandlers()
+		require.True(t, ok)
+		private := httptest.NewTLSServer(h.Scoped)
+		t.Cleanup(private.Close)
+		return a, h, private
+	}
+	a, h, private := start()
+	now := time.Now().UTC()
+	alert := model.Alert{Labels: model.LabelSet{"alertgroup": "infra", "alertname": "cpu", "type": "vmalert", "severity": "warning"}, StartsAt: now, EndsAt: now.Add(5 * time.Minute)}
+	require.Equal(t, 401, qualificationPost(h.Intake, "wrong", alert))
+	require.Equal(t, 200, qualificationPost(h.Intake, c.Token, alert))
+	for range 2 {
+		require.Contains(t, qualificationPage(t, private.Client(), private.URL, c.ReadKey, 200), `"pending"`)
+		qualificationPage(t, http.DefaultClient, "http://"+a.Addr(), c.ReadKey, 401)
+		require.NoError(t, a.Reload())
+	}
+	require.NoError(t, a.Stop(t.Context()))
+	require.NoError(t, a.Stop(t.Context()))
+	require.Equal(t, 503, qualificationPost(h.Intake, c.Token, alert))
+	_, ok := a.QualificationHandlers()
+	require.False(t, ok)
+	b, h, private := start()
+	require.Contains(t, qualificationPage(t, private.Client(), private.URL, c.ReadKey, 200), `"verifying"`)
+	select {
+	case <-received:
+		t.Fatal("released without refresh")
+	case <-time.After(4 * time.Second):
+	}
+	require.Contains(t, qualificationPage(t, private.Client(), private.URL, c.ReadKey, 200), `"verifying"`)
+	alert.EndsAt = alert.EndsAt.Add(time.Minute)
+	require.Equal(t, 200, qualificationPost(h.Intake, c.Token, alert))
+	select {
+	case d := <-received:
+		require.Equal(t, "1777bf37-9333-4d2b-96fc-731c346470b5", d.Rule)
+	case <-time.After(4 * time.Second):
+		t.Fatal("worker never delivered")
+	}
+	require.NoError(t, b.Stop(t.Context()))
+	s, err := q.OpenPinned(c.Path, c.Limit, c.Expected)
+	require.NoError(t, err)
+	require.NoError(t, s.Close())
+}
+
+func TestAppQualificationEnrollment(t *testing.T) {
+	ordinary := newQualificationApp(t, nil)
+	require.NoError(t, ordinary.Start())
+	_, ok := ordinary.QualificationHandlers()
+	require.False(t, ok)
+	require.NoError(t, ordinary.Stop(t.Context()))
+	c := qualificationFixture(t)
+	before := newQualificationApp(t, c)
+	require.NoError(t, before.Stop(t.Context()))
+	for _, change := range []func(*Options){
+		func(o *Options) { o.ClusterBindAddr = "127.0.0.1:0" },
+		func(o *Options) { o.ActionOwner.OperatorKeyFile = "configured" },
+		func(o *Options) { o.PersistenceKey = bytes.Repeat([]byte("l"), 32) },
+		func(o *Options) { o.InhibitionKey = c.ReadKey },
+		func(o *Options) {
+			o.InhibitionObservations = true
+			o.InhibitionObservationURL = "https://example.invalid"
+			o.InhibitionObservationKeyFile = filepath.Join(t.TempDir(), "key")
+			require.NoError(t, os.WriteFile(o.InhibitionObservationKeyFile, c.ReadKey, 0600))
+		},
+	} {
+		opts := testOptions(t)
+		opts.Qualification = c
+		change(&opts)
+		_, err := New(opts)
+		require.Error(t, err)
+	}
+	c.Path += ".absent"
+	bad := newQualificationApp(t, c)
+	first := bad.Start()
+	require.Error(t, first)
+	require.ErrorIs(t, bad.Start(), first)
+	require.NoFileExists(t, c.Path)
+	require.NoError(t, bad.Stop(t.Context()))
+}
+
+func TestAppQualificationDrainDeadline(t *testing.T) {
+	c := qualificationFixture(t)
+	admitted, unblock := make(chan struct{}), make(chan struct{})
+	c.Submit = func(ctx context.Context, _ model.Alert) error {
+		close(admitted)
+		<-ctx.Done()
+		<-unblock
+		return ctx.Err()
+	}
+	a := newQualificationApp(t, c)
+	release := sync.OnceFunc(func() { close(unblock) })
+	defer release()
+	require.NoError(t, a.Start())
+	waitHealthy(t, a.Addr())
+	h, ok := a.QualificationHandlers()
+	require.True(t, ok)
+	now := time.Now().UTC()
+	alert := model.Alert{Labels: model.LabelSet{"alertgroup": "infra", "alertname": "ordinary", "type": "vmalert"}, StartsAt: now, EndsAt: now.Add(5 * time.Minute)}
+	reply := make(chan int, 1)
+	go func() { reply <- qualificationPost(h.Intake, c.Token, alert) }()
+	select {
+	case <-admitted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("ordinary submission did not start")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	err := a.Stop(ctx)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorContains(t, err, "qualification drain")
+	_, ok = a.QualificationHandlers()
+	require.False(t, ok)
+	require.Equal(t, 503, qualificationPost(h.Intake, c.Token, alert))
+	// The worker cannot give up its volume while an admitted request uses it.
+	s, err := q.OpenPinned(c.Path, c.Limit, c.Expected)
+	if s != nil {
+		_ = s.Close()
+	}
+	require.Error(t, err)
+	release()
+	select {
+	case code := <-reply:
+		require.Equal(t, 503, code)
+	case <-time.After(3 * time.Second):
+		t.Fatal("request did not drain")
+	}
+	drain, done := context.WithTimeout(t.Context(), 3*time.Second)
+	defer done()
+	require.NoError(t, a.qualification.runtime.WaitContext(drain))
+	s, err = q.OpenPinned(c.Path, c.Limit, c.Expected)
+	require.NoError(t, err)
+	require.NoError(t, s.Close())
+}
+
+func TestAppQualificationRun(t *testing.T) {
+	c := qualificationFixture(t)
+	opts := testOptions(t)
+	opts.Qualification = c
+	addr := freeLoopbackAddr(t)
+	addrs := []string{addr}
+	opts.WebConfig.WebListenAddresses = &addrs
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, opts) }()
+	waitHealthy(t, addr)
+	s, err := q.OpenPinned(c.Path, c.Limit, c.Expected)
+	if s != nil {
+		_ = s.Close()
+	}
+	require.Error(t, err)
+	cancel()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(8 * time.Second):
+		t.Fatal("Run did not drain")
+	}
+	s, err = q.OpenPinned(c.Path, c.Limit, c.Expected)
+	require.NoError(t, err)
+	require.NoError(t, s.Close())
+}

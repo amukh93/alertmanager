@@ -130,3 +130,14 @@ func (api *API) StartQualification(ctx context.Context, c QualificationConfig) (
 	}()
 	return r, nil
 }
+
+// WaitContext bounds the caller's wait without relinquishing ownership of a
+// store still in use by admitted handlers. Cleanup continues after timeout.
+func (r *QualificationRuntime) WaitContext(ctx context.Context) error {
+	select {
+	case <-r.done:
+		return r.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
