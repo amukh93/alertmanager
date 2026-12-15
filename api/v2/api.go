@@ -421,12 +421,12 @@ func (api *API) postAlertsHandler(params alert_ops.PostAlertsParams) middleware.
 	defer span.End()
 
 	alerts := OpenAPIAlertsToAlerts(ctx, params.Alerts)
-	return api.postNativeAlerts(ctx, span, logger, alerts, conversionActor(params.HTTPRequest.Context()))
+	return api.postNativeAlerts(ctx, span, logger, alerts, conversionActor(params.HTTPRequest.Context()), false)
 }
 
 // postNativeAlerts is the common path after decoding. Direct VMAlert samples
 // have no conversion actor and use the same sanitization and provider as POST.
-func (api *API) postNativeAlerts(ctx context.Context, span trace.Span, logger *slog.Logger, alerts []prometheus_model.Alert, actor string) middleware.Responder {
+func (api *API) postNativeAlerts(ctx context.Context, span trace.Span, logger *slog.Logger, alerts []prometheus_model.Alert, actor string, privateVM bool) middleware.Responder {
 	var managedProof string
 	for i := range alerts {
 		delete(alerts[i].Labels, "__oscar_managed_native")
@@ -517,6 +517,9 @@ func (api *API) postNativeAlerts(ctx context.Context, span trace.Span, logger *s
 		// and become an internal alert.
 		storedAlert := alert.New(*alrt, now, timeout)
 		storedAlert.EndTimeSource = endTimeSource
+		if privateVM && !timeout && !alrt.EndsAt.After(now) {
+			storedAlert.MarkVMAlertClear()
+		}
 		if timeout {
 			storedAlert.ResolveTimeout = resolveTimeout
 		}

@@ -176,7 +176,7 @@ func (api *API) submitOrdinary(ctx context.Context, sample model.Alert) error {
 	}
 	ctx, span := tracer.Start(eventrecorder.WithEventRecording(ctx), "api.postAlertsHandler")
 	defer span.End()
-	result := api.postNativeAlerts(ctx, span, api.logger, []model.Alert{sample}, "")
+	result := api.postNativeAlerts(ctx, span, api.logger, []model.Alert{sample}, "", true)
 	if _, ok := result.(*alert_ops.PostAlertsOK); !ok {
 		return q.ErrDelivery
 	}

@@ -598,6 +598,12 @@ func (a *Alerts) putLocked(ctx context.Context, messages *[]*provider.Alert, ale
 		// Check that there's an alert existing within the store before
 		// trying to merge.
 		if old, err := a.alerts.Get(fp); err == nil {
+			// An identical private clear must leave the published source intact.
+			// Replacing it invalidates a concurrent terminal dispatch. Only a
+			// stored explicit clear proves success, never an expired firing.
+			if alrt.RepeatsVMAlertClear(old) {
+				continue
+			}
 			// Ignore explicit clears from disjoint earlier intervals before any side effects.
 			if !alrt.Timeout && alrt.Resolved() && alrt.EndsAt.Before(old.StartsAt) {
 				continue

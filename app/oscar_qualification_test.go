@@ -381,8 +381,9 @@ func TestAppQualificationSharedNotifier(t *testing.T) {
 	now := time.Now().UTC()
 	ordinary := model.Alert{Labels: model.LabelSet{"alertgroup": "oscar-housekeeping", "alertname": "OscarHousekeepingCleanupFailed"}, StartsAt: now, EndsAt: now.Add(time.Hour)}
 	held := model.Alert{Labels: model.LabelSet{"alertgroup": "infra", "type": "vmalert", "alertname": "cpu"}, StartsAt: now, EndsAt: now.Add(time.Hour)}
+	control := model.Alert{Labels: model.LabelSet{"alertgroup": "infra", "type": "vmalert", "alertname": "memory"}, StartsAt: now, EndsAt: now.Add(time.Hour)}
 	post := func() {
-		raw, err := json.Marshal([]model.Alert{ordinary, held})
+		raw, err := json.Marshal([]model.Alert{ordinary, held, control})
 		require.NoError(t, err)
 		req := httptest.NewRequest("POST", "https://private/api/v2/alerts", bytes.NewReader(raw))
 		req.Header.Set("Authorization", "Bearer "+c.Token)
@@ -401,9 +402,25 @@ func TestAppQualificationSharedNotifier(t *testing.T) {
 	require.True(t, stored.StartsAt.Equal(now))
 	ordinary.EndsAt = time.Now().UTC()
 	held.EndsAt = ordinary.EndsAt
+	control.EndsAt = ordinary.EndsAt
 	post()
 	require.NotContains(t, qualificationPage(t, private.Client(), private.URL, c.ReadKey, 200), `"pending"`)
 	stored, err = provider.Get(ordinary.Fingerprint())
 	require.NoError(t, err)
 	require.True(t, stored.Resolved())
+	for _, sample := range []*model.Alert{&ordinary, &control} {
+		before, err := provider.Get(sample.Fingerprint())
+		require.NoError(t, err)
+		require.True(t, before.Resolved())
+		post()
+		after, err := provider.Get(sample.Fingerprint())
+		require.NoError(t, err)
+		require.Same(t, before, after, "a repeated clear must not invalidate an in-flight dispatch")
+		sample.Annotations = model.LabelSet{"summary": "updated"}
+		post()
+		updated, err := provider.Get(sample.Fingerprint())
+		require.NoError(t, err)
+		require.NotSame(t, after, updated)
+		require.Equal(t, sample.Annotations, updated.Annotations)
+	}
 }
