@@ -376,6 +376,8 @@ done:
 				pending[i] = &models.OscarPendingAction{Action: &a.Action, AdmittedAt: new(a.AdmittedAt.Format(time.RFC3339Nano)), EligibleAt: new(a.EligibleAt.Format(time.RFC3339Nano)), Revision: &a.Revision, RuleIds: a.RuleIDs}
 				if visible != nil {
 					pending[i].RuleIds = []string{}
+				} else if scope != nil && scope.qualification && c.projected {
+					pending[i].Episode = a.Episode
 				}
 			}
 			controls[c.fingerprint] = models.OscarDeliveryControls{ServerTime: new(e.ServerTime.Format(time.RFC3339Nano)), Silenced: &e.Silenced, Inhibited: &e.Inhibited, Unknown: &e.Unknown, Pending: pending}

@@ -59,13 +59,16 @@ func TestNativeQualificationPage(t *testing.T) {
 	observe := func(at time.Time) {
 		raw, err := json.Marshal(a)
 		require.NoError(t, err)
-		_, err = s.ObserveVMAlert(q.Key{Scope: "site", Producer: "producer", Resource: "cpu"}, q.Source{Type: "vmalert", VerifiedScrape: true}, q.VMAlert{StartsAt: a.StartsAt, EndsAt: a.EndsAt, Payload: raw}, q.Policy{Types: policy, Revision: 3, Rule: "private", Seconds: 60}, at)
+		_, err = s.ObserveVMAlert(q.Key{Scope: "site", Producer: "producer", Resource: fmt.Sprintf("%064x", 1)}, q.Source{Type: "vmalert", VerifiedScrape: true}, q.VMAlert{StartsAt: a.StartsAt, EndsAt: a.EndsAt, Payload: raw}, q.Policy{Types: policy, Revision: 3, Rule: "private", Seconds: 60}, at)
 		require.NoError(t, err)
 	}
 	observe(now)
 	private := api.scopedPageReader(http.NotFoundHandler(), []byte(scopeTestKey), true)
 	read := func(version int, team, query string) models.OscarAlertPage {
 		body := fmt.Sprintf(`{"version":%d,"scope":{"unrestricted":false,"allow":[{"items":[{"field":"label:team","operator":"equals","value":"%s"}]}],"deny":[]},"query":%s}`, version, team, query)
+		if team == "full" {
+			body = fmt.Sprintf(`{"version":%d,"scope":{"unrestricted":true,"allow":[],"deny":[]},"query":%s}`, version, query)
+		}
 		w := newScopedRecorder()
 		private.ServeHTTP(w, scopedRequest(body, "native-scoped-page-v1", time.Now()))
 		require.Equal(t, 200, w.Code, w.Body.String())
@@ -92,6 +95,11 @@ func TestNativeQualificationPage(t *testing.T) {
 		wait := controls.Pending[0]
 		require.Equal(t, state, *wait.Action)
 		require.Empty(t, wait.RuleIds)
+		require.Empty(t, wait.Episode)
+		full := read(2, "full", `{"delivery_controls":["persistence"]}`)
+		whole := full.DeliveryControlsByFingerprint[a.Fingerprint().String()]
+		require.Len(t, whole.Pending, 1)
+		require.Equal(t, fmt.Sprintf("%064x.%d.%d.3", 1, now.UnixNano(), now.UnixNano()), whole.Pending[0].Episode)
 		require.Equal(t, now.Add(time.Minute).Format(time.RFC3339Nano), *wait.EligibleAt)
 		require.Empty(t, page.TimingByFingerprint)
 	}
