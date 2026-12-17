@@ -61,7 +61,10 @@ func shortWaitValidity(end, now time.Time) bool {
 }
 
 func (r *Receiver) bound(a model.Alert) bool {
-	return string(a.Labels["alertgroup"]) == r.group && a.Labels["type"] == "vmalert"
+	// New packages use a reserved, versioned binding. Preserve older
+	// installations' exact source group, including an identically named group.
+	all := r.scope == "oscar-local-v1" && r.producer == "vmalert-direct-v1" && r.group == "all-vmalert"
+	return a.Labels["type"] == "vmalert" && (all || string(a.Labels["alertgroup"]) == r.group)
 }
 
 func (r *Receiver) decode(body io.Reader, now time.Time) ([]sample, error) {
@@ -128,7 +131,7 @@ func (r *Receiver) decodeBatch(body io.Reader, now time.Time, shared bool) ([]sa
 }
 
 // SharedNotifier is only for a trusted VMAlert sender serving several groups.
-// Only the bound group and type may participate in a wait.
+// Only the configured binding and type may participate in a wait.
 func (r *ManagedReceiver) SharedNotifier() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { r.receiver.serve(w, req, true) })
 }

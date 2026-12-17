@@ -170,3 +170,18 @@ func TestVMRetentionSweep(t *testing.T) {
 	_, ok = s.vmBound.Load(e.Key)
 	require.False(t, ok)
 }
+
+func TestVerifiedBinding(t *testing.T) {
+	r := &Receiver{scope: "oscar-local-v1", producer: "vmalert-direct-v1", group: "all-vmalert"}
+	a := model.Alert{Labels: model.LabelSet{"type": "vmalert", "alertgroup": "snmp-polling"}}
+	require.True(t, r.bound(a))
+	for _, ty := range []string{"smtp", "snmp", "webhook", ""} {
+		a.Labels["type"] = model.LabelValue(ty)
+		require.False(t, r.bound(a))
+	}
+	r.scope = "site"
+	a.Labels["type"] = "vmalert"
+	require.False(t, r.bound(a))
+	r.group = "snmp-polling"
+	require.True(t, r.bound(a))
+}
