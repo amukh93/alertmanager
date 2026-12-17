@@ -126,6 +126,7 @@ func (s *Store) observeVM(tx *bolt.Tx, r *Row, e Event, p Policy, now time.Time,
 	if r.State == Discarded && r.Expired {
 		if e.Clear {
 			r.Expired = false
+			r.RetireAfter = now.Add(vmRetention)
 			r.Clear = true
 			return nil
 		}
@@ -150,6 +151,7 @@ func (s *Store) observeVM(tx *bolt.Tx, r *Row, e Event, p Policy, now time.Time,
 		r.Hash = hash
 		if held(r.State) {
 			r.State = Discarded
+			r.RetireAfter = now.Add(vmRetention)
 			return nil
 		}
 		return enqueue(tx, r, now, nil)
@@ -182,7 +184,7 @@ func (s *Store) observeVM(tx *bolt.Tx, r *Row, e Event, p Policy, now time.Time,
 			r.Deadline = d
 		}
 	}
-	if now.After(r.Deadline) || e.Critical && r.Policy.CriticalSeconds == 0 {
+	if ordinaryRelease && r.Permit || now.After(r.Deadline) || e.Critical && r.Policy.CriticalSeconds == 0 {
 		// The private receiver transfers ownership exactly like an ordinary
 		// bypass. Its caller submits the live sample after the transaction.
 		if ordinaryRelease {

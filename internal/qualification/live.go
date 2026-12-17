@@ -9,10 +9,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"github.com/google/uuid"
 	"io"
 	"net/http"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -21,12 +23,25 @@ const proofHeader = "X-Oscar-Publication"
 
 var proofFormat = regexp.MustCompile(`^[0-9]{10}\.[0-9a-f]{32}\.[0-9a-f]{64}$`)
 
+type permit struct{ Episode, Actor, Reason string }
+
+func permitID(s string) bool {
+	v, err := uuid.Parse(s)
+	return err == nil && v != uuid.Nil && v.String() == s
+}
+
+// Episode binds a command to this admission, even if a later wait reuses startsAt.
+func (r Row) Episode() string {
+	return strings.Join([]string{r.Resource, strconv.FormatUint(r.Occurrence, 10), strconv.FormatInt(r.FirstSeen.UnixNano(), 10), strconv.FormatInt(r.Policy.Revision, 10)}, ".")
+}
+
 type liveCommand struct {
 	Operation string
 	Expected  Receipt
 	RequestID string
 	Digest    string
 	Selection *Selection
+	Permit    *permit `json:",omitempty"`
 }
 type liveReply struct {
 	Operation string  `json:"operation"`
@@ -52,7 +67,31 @@ func (r *ManagedReceiver) execute(cmd liveCommand) liveReply {
 	if cmd.Expected.Binding != current.Binding {
 		return rejected
 	}
+	if cmd.Permit != nil && cmd.Operation != "release" {
+		return rejected
+	}
 	switch cmd.Operation {
+	case "release":
+		p := cmd.Permit
+		if p == nil || cmd.Selection != nil || cmd.Digest != "" || cmd.Expected != (Receipt{Binding: current.Binding}) || !permitID(cmd.RequestID) || !permitID(p.Actor) {
+			return rejected
+		}
+		parts := strings.Split(p.Episode, ".")
+		if len(parts) != 4 || len(parts[0]) != 64 {
+			return rejected
+		}
+		occurrence, err := strconv.ParseUint(parts[1], 10, 64)
+		if err != nil {
+			return rejected
+		}
+		rev, err := strconv.ParseInt(parts[3], 10, 64)
+		if err != nil {
+			return rejected
+		}
+		c := Release{Key: Key{current.Scope, current.Producer, parts[0]}, Actor: p.Actor, Reason: p.Reason, Episode: p.Episode, Occurrence: occurrence, Revision: rev, Request: cmd.RequestID, Authorized: true}
+		if r.receiver.store.release(c, r.receiver.now()) != nil {
+			return rejected
+		}
 	case "status":
 		if cmd.Expected != (Receipt{Binding: current.Binding}) || cmd.RequestID != "" || cmd.Digest != "" || cmd.Selection != nil {
 			return rejected

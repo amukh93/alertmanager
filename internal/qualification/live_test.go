@@ -93,7 +93,7 @@ func TestLiveProtocol(t *testing.T) {
 	id := uuid.NewString()
 	_, rec, err := prepare(zero.Binding, 1, id, sel)
 	require.NoError(t, err)
-	cmd := liveCommand{"apply", zero, id, rec.Digest, &sel}
+	cmd := liveCommand{"apply", zero, id, rec.Digest, &sel, nil}
 	send := func(cmd liveCommand, secret []byte, want int) liveReply {
 		raw, err := json.Marshal(cmd)
 		require.NoError(t, err)
@@ -140,13 +140,13 @@ func TestLiveProtocol(t *testing.T) {
 	changed.Rules[0].DurationSeconds++
 	_, different, err := prepare(zero.Binding, 1, id, changed)
 	require.NoError(t, err)
-	require.Equal(t, "rejected", send(liveCommand{"apply", zero, id, different.Digest, &changed}, key, 200).Operation)
+	require.Equal(t, "rejected", send(liveCommand{"apply", zero, id, different.Digest, &changed, nil}, key, 200).Operation)
 	require.NoError(t, r.receiver.store.Close())
 	empty := Selection{[]string{}, []string{}, []config.PersistenceRule{}}
 	next := uuid.NewString()
 	_, disabled, err := prepare(zero.Binding, 2, next, empty)
 	require.NoError(t, err)
-	require.Equal(t, "reconcile", send(liveCommand{"apply", rec.Receipt, next, disabled.Digest, &empty}, key, 200).Operation)
+	require.Equal(t, "reconcile", send(liveCommand{"apply", rec.Receipt, next, disabled.Digest, &empty, nil}, key, 200).Operation)
 	require.Equal(t, "reconcile", send(cmd, key, 200).Operation)
 }
 

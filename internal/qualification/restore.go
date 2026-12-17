@@ -33,6 +33,20 @@ func (s *Store) restore(now time.Time) error {
 					}
 					continue
 				}
+				if r.vmBound() && r.State == Discarded && r.Head == "" && r.Tail == "" {
+					if r.RetireAfter.IsZero() {
+						// Legacy rows have no trustworthy local discard timestamp.
+						r.RetireAfter = now.Add(vmRetention)
+						if err := put(tx.Bucket(rows), key, r); err != nil {
+							return err
+						}
+					} else if !now.Before(r.RetireAfter) {
+						if err := s.retireVM(tx, r); err != nil {
+							return err
+						}
+						continue
+					}
+				}
 				if r.vmBound() {
 					s.vmBound.Store(r.Key, r.vmHint())
 				}

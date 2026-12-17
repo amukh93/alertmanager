@@ -62,6 +62,9 @@ func (s *Store) renew(e Event, hash [32]byte, now time.Time) (State, error) {
 	}
 	switch r.State {
 	case Pending:
+		if r.Permit {
+			return "", nil
+		}
 		if now.Before(r.FirstSeen) || !now.Before(r.Deadline) || !now.Before(r.ValidUntil) || e.Critical && r.FirstSeen.Add(time.Duration(r.Policy.CriticalSeconds)*time.Second).Before(r.Deadline) {
 			return "", nil
 		}

@@ -98,6 +98,8 @@ type Policy struct {
 
 // Row is the native projection for a single logical resource.
 type Row struct {
+	Permit        bool
+	RetireAfter   time.Time
 	Expired       bool // Only timer expiry permits a same-start retry.
 	LastConfirmed time.Time
 	Event
@@ -124,6 +126,7 @@ type Release struct {
 	Revision               int64
 	Actor, Reason, Request string
 	Authorized             bool
+	Episode                string `json:",omitempty"`
 }
 
 // Delivery is an immutable command retained until durable downstream acceptance.
@@ -152,6 +155,7 @@ type Store struct {
 
 	// Inspection must never choose the next delivery batch. Both positions
 	// are transient and move only under mu.
+	retentionCursor  []byte
 	inspectionCursor []byte
 	deliveryCursor   []byte
 }
@@ -309,6 +313,7 @@ func (s *Store) save(tx *bolt.Tx, old, r Row) error {
 		}
 	}
 	if r.State == Discarded {
+		r.Permit = false
 		r.Payload = nil
 		r.Policy = Policy{}
 	}
@@ -424,6 +429,7 @@ func (s *Store) observeAt(e Event, p Policy, now time.Time, clock func() time.Ti
 					}
 					r = old
 					r.State = Discarded
+					r.RetireAfter = now.Add(vmRetention)
 					return s.save(tx, old, r)
 				}
 				var prior *PriorOccurrence
@@ -601,6 +607,9 @@ func (s *Store) Advance(now time.Time) error {
 	if now.Year() < 1970 || now.Year() > 2200 {
 		return ErrInvalid
 	}
+	if err := s.sweepVM(now); err != nil {
+		return err
+	}
 	var ready, moreDue bool
 	if err := s.db.View(func(tx *bolt.Tx) error {
 		k, _ := tx.Bucket(due).Cursor().First()
@@ -662,6 +671,7 @@ func (s *Store) Advance(now time.Time) error {
 				if !r.StartsAt.IsZero() {
 					r.State = Discarded
 					r.Expired = true
+					r.RetireAfter = now.Add(vmRetention)
 					if err := s.save(tx, old, r); err != nil {
 						return err
 					}
@@ -693,6 +703,13 @@ func (s *Store) Advance(now time.Time) error {
 
 // Release audits an operator decision atomically with the normal handoff.
 func (s *Store) Release(cmd Release, now time.Time) error {
+	if cmd.Episode != "" {
+		return ErrInvalid
+	}
+	return s.release(cmd, now)
+}
+
+func (s *Store) release(cmd Release, now time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -720,7 +737,12 @@ func (s *Store) Release(cmd Release, now time.Time) error {
 			return ErrStale
 		}
 		next := old
-		if err := enqueue(tx, &next, now, &cmd); err != nil {
+		if cmd.Episode != "" {
+			if old.Permit || old.Episode() != cmd.Episode || old.StartsAt.IsZero() {
+				return ErrConflict
+			}
+			next.Permit = true
+		} else if err := enqueue(tx, &next, now, &cmd); err != nil {
 			return err
 		}
 		if err := s.reserveRecord(b); err != nil {

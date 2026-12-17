@@ -4,7 +4,9 @@
 package qualification
 
 import (
+	"bytes"
 	"encoding/json"
+	"time"
 
 	bolt "go.etcd.io/bbolt"
 )
@@ -83,4 +85,60 @@ func (s *Store) reserveRecord(b *bolt.Bucket) error {
 	}
 	_, err := b.NextSequence()
 	return err
+}
+
+// The direct receiver caps live leases at 24h. No queued replay sources
+// are admitted. Extra time covers the complete verification window.
+const vmRetention = 24*time.Hour + refreshWindow
+
+func (s *Store) retireVM(tx *bolt.Tx, r Row) error {
+	if err := tx.Bucket(activeIndex).Delete(r.Key.bytes()); err != nil {
+		return err
+	}
+	tx.OnCommit(func() { s.vmBound.Delete(r.Key); delete(s.marks, r.Key) })
+	return removeRecord(tx.Bucket(rows), r.Key.bytes())
+}
+
+// Called under mu. Neither the timer nor admission can replace a row
+// between selection and deletion. Avoid a write transaction on idle ticks.
+func (s *Store) sweepVM(now time.Time) error {
+	var expired []Row
+	var last []byte
+	if err := s.db.View(func(tx *bolt.Tx) error {
+		c := tx.Bucket(activeIndex).Cursor()
+		k, v := c.Seek(s.retentionCursor)
+		if k != nil && bytes.Equal(k, s.retentionCursor) {
+			k, v = c.Next()
+		}
+		for i := 0; k != nil && i < 128; i++ {
+			last = k
+			if State(v) == Discarded {
+				var r Row
+				if err := read(tx.Bucket(rows).Get(k), &r); err == nil && r.vmBound() && bytes.Equal(r.Key.bytes(), k) && r.State == Discarded && r.Head == "" && r.Tail == "" && !r.RetireAfter.IsZero() && !now.Before(r.RetireAfter) {
+					expired = append(expired, r)
+				}
+			}
+			k, v = c.Next()
+		}
+		if k == nil {
+			last = nil
+		} else {
+			last = bytes.Clone(last)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	s.retentionCursor = last
+	if len(expired) == 0 {
+		return nil
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		for _, r := range expired {
+			if err := s.retireVM(tx, r); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }

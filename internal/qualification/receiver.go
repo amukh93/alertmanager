@@ -226,7 +226,10 @@ func (r *Receiver) receive(ctx context.Context, item sample, now time.Time) erro
 		}
 	}
 	var p Policy
-	if current.enabled && a.StartsAt.After(current.since) {
+	// Attach sets since to boot. A restored binding is evidence that the
+	// pre-boot occurrence was waiting, even after verification expires.
+	hint, bound := r.store.vmBound.Load(item.key)
+	if current.enabled && (a.StartsAt.After(current.since) || bound && (hint.(time.Time).IsZero() || a.StartsAt.Equal(hint.(time.Time)))) {
 		p = current.rules.Select(source, item.alert.Labels)
 	}
 	state, err := r.store.observeVMAlertAt(item.key, source, a, p, now, r.now, true)

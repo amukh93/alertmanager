@@ -81,7 +81,7 @@ func (api *API) capturePage(ctx context.Context, scope *pageScope, fold *oscarCa
 			}
 		}
 		projected[fp] = waitProjection{a: a, unknown: row.State == q.Unverified, pending: persistenceAction{
-			Action: string(row.State), Revision: row.Policy.Revision, RuleIDs: []string{row.Policy.Rule}, AdmittedAt: row.FirstSeen.UTC(), EligibleAt: row.Deadline.UTC(),
+			Episode: row.Episode(), Action: string(row.State), Revision: row.Policy.Revision, RuleIDs: []string{row.Policy.Rule}, AdmittedAt: row.FirstSeen.UTC(), EligibleAt: row.Deadline.UTC(),
 		}}
 	}
 	return iter, projected, now, nil
