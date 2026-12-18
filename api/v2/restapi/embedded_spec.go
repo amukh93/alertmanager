@@ -581,6 +581,12 @@ func init() {
           },
           {
             "type": "string",
+            "description": "Comma-separated intersection of silenced, inhibited, persistence and unknown.",
+            "name": "delivery_controls",
+            "in": "query"
+          },
+          {
+            "type": "string",
             "name": "grid_filter",
             "in": "query"
           },
@@ -1720,6 +1726,13 @@ func init() {
           "type": "integer",
           "format": "int64"
         },
+        "delivery_controls_by_fingerprint": {
+          "description": "Independent silenced, inhibited and unknown flags, pending actions and server_time for each selected fingerprint.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/oscarDeliveryControls"
+          }
+        },
         "records": {
           "$ref": "#/definitions/gettableAlerts"
         },
@@ -1833,6 +1846,36 @@ func init() {
         }
       },
       "additionalProperties": false
+    },
+    "oscarDeliveryControls": {
+      "type": "object",
+      "required": [
+        "silenced",
+        "inhibited",
+        "unknown",
+        "server_time",
+        "pending"
+      ],
+      "properties": {
+        "inhibited": {
+          "type": "boolean"
+        },
+        "pending": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/oscarPendingAction"
+          }
+        },
+        "server_time": {
+          "type": "string"
+        },
+        "silenced": {
+          "type": "boolean"
+        },
+        "unknown": {
+          "type": "boolean"
+        }
+      }
     },
     "oscarDispatchTarget": {
       "type": "object",
@@ -2184,6 +2227,41 @@ func init() {
       },
       "additionalProperties": false,
       "x-elm-omit-absent": "logicOperator"
+    },
+    "oscarPendingAction": {
+      "type": "object",
+      "required": [
+        "action",
+        "revision",
+        "rule_ids",
+        "admitted_at",
+        "eligible_at"
+      ],
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "admitted_at": {
+          "type": "string"
+        },
+        "eligible_at": {
+          "type": "string"
+        },
+        "episode": {
+          "description": "Exact admission identifier for authorized early release on the private native page.",
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "rule_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
     },
     "oscarPolicyBinding": {
       "type": "object",
@@ -3227,6 +3305,12 @@ func init() {
           {
             "type": "string",
             "name": "quick_search",
+            "in": "query"
+          },
+          {
+            "type": "string",
+            "description": "Comma-separated intersection of silenced, inhibited, persistence and unknown.",
+            "name": "delivery_controls",
             "in": "query"
           },
           {
@@ -4564,6 +4648,13 @@ func init() {
           "type": "integer",
           "format": "int64"
         },
+        "delivery_controls_by_fingerprint": {
+          "description": "Independent silenced, inhibited and unknown flags, pending actions and server_time for each selected fingerprint.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/oscarDeliveryControls"
+          }
+        },
         "records": {
           "$ref": "#/definitions/gettableAlerts"
         },
@@ -4678,6 +4769,36 @@ func init() {
         }
       },
       "additionalProperties": false
+    },
+    "oscarDeliveryControls": {
+      "type": "object",
+      "required": [
+        "silenced",
+        "inhibited",
+        "unknown",
+        "server_time",
+        "pending"
+      ],
+      "properties": {
+        "inhibited": {
+          "type": "boolean"
+        },
+        "pending": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/oscarPendingAction"
+          }
+        },
+        "server_time": {
+          "type": "string"
+        },
+        "silenced": {
+          "type": "boolean"
+        },
+        "unknown": {
+          "type": "boolean"
+        }
+      }
     },
     "oscarDispatchTarget": {
       "type": "object",
@@ -4998,6 +5119,41 @@ func init() {
       },
       "additionalProperties": false,
       "x-elm-omit-absent": "logicOperator"
+    },
+    "oscarPendingAction": {
+      "type": "object",
+      "required": [
+        "action",
+        "revision",
+        "rule_ids",
+        "admitted_at",
+        "eligible_at"
+      ],
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "admitted_at": {
+          "type": "string"
+        },
+        "eligible_at": {
+          "type": "string"
+        },
+        "episode": {
+          "description": "Exact admission identifier for authorized early release on the private native page.",
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "rule_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
     },
     "oscarPolicyBinding": {
       "type": "object",

@@ -465,6 +465,10 @@ paths:
           name: quick_search
           type: string
         - in: query
+          name: delivery_controls
+          description: Comma-separated intersection of silenced, inhibited, persistence and unknown.
+          type: string
+        - in: query
           name: grid_filter
           type: string
         - in: query
@@ -1178,6 +1182,11 @@ definitions:
         type: object
         additionalProperties:
           $ref: '#/definitions/oscarAlertTiming'
+      delivery_controls_by_fingerprint:
+        type: object
+        description: Independent silenced, inhibited and unknown flags, pending actions and server_time for each selected fingerprint.
+        additionalProperties:
+          $ref: '#/definitions/oscarDeliveryControls'
       source_severity_by_fingerprint:
         type: object
         description: Source severity from the same sampled alert, present when it differs from the effective severity.
@@ -1189,6 +1198,42 @@ definitions:
       - total_records
       - total_pages
       - timing_by_fingerprint
+  oscarDeliveryControls:
+    type: object
+    required: [silenced, inhibited, unknown, server_time, pending]
+    properties:
+      silenced:
+        type: boolean
+      inhibited:
+        type: boolean
+      unknown:
+        type: boolean
+      server_time:
+        type: string
+      pending:
+        type: array
+        items:
+          $ref: '#/definitions/oscarPendingAction'
+  oscarPendingAction:
+    type: object
+    required: [action, revision, rule_ids, admitted_at, eligible_at]
+    properties:
+      action:
+        type: string
+      revision:
+        type: integer
+        format: int64
+      rule_ids:
+        type: array
+        items:
+          type: string
+      admitted_at:
+        type: string
+      eligible_at:
+        type: string
+      episode:
+        type: string
+        description: Exact admission identifier for authorized early release on the private native page.
   oscarAlertTiming:
     type: object
     properties:

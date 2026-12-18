@@ -34,11 +34,13 @@ const shutdownTimeout = 5 * time.Second
 // Start begins serving HTTP traffic on the listeners established by New.
 // It returns immediately; the listen goroutine signals any error via the
 // channel drained by serveLoop. Subsequent calls are no-ops.
-func (a *App) Start() error {
+func (a *App) Start() error { return a.start(context.Background()) }
+
+func (a *App) start(parent context.Context) error {
 	a.mtx.Lock()
 	defer a.mtx.Unlock()
 
-	if a.started {
+	if a.started || a.startErr != nil {
 		// Idempotent: report the outcome of the first call.
 		return a.startErr
 	}
@@ -50,6 +52,15 @@ func (a *App) Start() error {
 		return a.startErr
 	}
 
+	if a.opts.Qualification != nil {
+		if err := a.qualification.start(parent, a.opts.Qualification); err != nil {
+			if l := a.qualification.listener; l != nil {
+				_ = l.Close()
+			}
+			a.startErr = fmt.Errorf("start native qualification: %w", err)
+			return a.startErr
+		}
+	}
 	a.routerQuit = make(chan struct{})
 	a.routerDone = make(chan struct{})
 
@@ -62,7 +73,11 @@ func (a *App) Start() error {
 	go a.reloadRouter()
 
 	go func() {
-		errCh := make(chan error, len(a.listeners))
+		errCh := make(chan error, len(a.servers))
+		if private := a.qualification.listener; private != nil {
+			server := a.servers[len(a.listeners)]
+			go func() { errCh <- server.ServeTLS(private, "", "") }()
+		}
 		for idx, listener := range a.listeners {
 			server := a.servers[idx]
 			go func() {
@@ -70,7 +85,7 @@ func (a *App) Start() error {
 			}()
 		}
 		reported := false
-		for range a.listeners {
+		for range a.servers {
 			if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
 				a.logger.Error("Listen error", "err", err)
 				if !reported {
@@ -213,6 +228,10 @@ func (a *App) Stop(ctx context.Context) error {
 	shutdownCtx, cancel := context.WithTimeout(ctx, shutdownTimeout)
 	defer cancel()
 
+	if a.qualification.cancel != nil {
+		a.qualification.cancel()
+		a.qualification.handlers.Store(nil)
+	}
 	// Stop accepting new HTTP traffic first so in-flight handlers
 	// don't observe collaborators being torn down underneath them. The
 	// reload router is still running at this point so any in-flight
@@ -274,6 +293,11 @@ func (a *App) Stop(ctx context.Context) error {
 				stopErr = errors.Join(stopErr, fmt.Errorf("serve drain: %w", shutdownCtx.Err()))
 				break drain
 			}
+		}
+	}
+	if r := a.qualification.runtime; r != nil {
+		if err := r.WaitContext(shutdownCtx); err != nil {
+			stopErr = errors.Join(stopErr, fmt.Errorf("qualification drain: %w", err))
 		}
 	}
 	// Run remaining cleanups in reverse-registration (LIFO) order,

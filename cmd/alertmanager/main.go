@@ -50,11 +50,16 @@ func run() int {
 	}
 
 	var (
+		qualificationSet                  bool
+		qualificationDir                  = kingpin.Flag("oscar.qualification-dir", "Read-only private VMAlert enrollment directory.").IsSetByUser(&qualificationSet).String()
+		dynamicQualification              = kingpin.Flag("oscar.dynamic-qualification-address", "Bind the enrolled receiver to the sole private IPv4 of a single-interface container.").Bool()
+		initializeQualification           = kingpin.Flag("oscar.initialize-qualification", "Initialize an empty fenced wait volume and exit.").Bool()
 		configFile                        = kingpin.Flag("config.file", "Alertmanager configuration file name.").Default("alertmanager.yml").String()
 		dataDir                           = kingpin.Flag("storage.path", "Base path for data storage.").Default("data/").String()
 		oscarInhibitionObservations       = kingpin.Flag("oscar.inhibition-observations", "Enable best-effort bounded native inhibition observations.").Bool()
 		oscarInhibitionObservationURL     = kingpin.Flag("oscar.inhibition-observation-url", "Fixed owner-service inhibition observation endpoint.").String()
 		oscarInhibitionObservationKeyFile = kingpin.Flag("oscar.inhibition-observation-key-file", "Dedicated inhibition observation credential file.").String()
+		oscarPersistenceKeyFile           = kingpin.Flag("oscar.persistence-key-file", "Dedicated OSCAR native persistence publisher credential file.").String()
 		oscarInhibitionKeyFile            = kingpin.Flag("oscar.inhibition-key-file", "Dedicated OSCAR managed inhibition service credential file.").String()
 		oscarConversionKeys               = kingpin.Flag("oscar.conversion-ingress-key", "Confined producer/key-id:secret-file admission binding; repeat for each actor.").Strings()
 		actionEnabled                     = kingpin.Flag("oscar.native-actions", "Enable the version-gated native action owner.").Bool()
@@ -131,6 +136,23 @@ func run() int {
 	kingpin.Version(version.Print("alertmanager"))
 	kingpin.CommandLine.GetFlag("help").Short('h')
 	kingpin.Parse()
+	ceiling := os.Getenv("NATIVE_QUALIFICATION_ALLOWED")
+	if *dynamicQualification && (!qualificationSet || *initializeQualification) {
+		fmt.Fprintln(os.Stderr, "dynamic qualification requires an enrolled runtime")
+		return 1
+	}
+	if qualificationSet || *initializeQualification {
+		if *qualificationDir == "" || *clusterBindAddr != "" || *oscarPersistenceKeyFile != "" {
+			fmt.Fprintln(os.Stderr, "qualification requires an explicit directory, single owner and no legacy persistence")
+			return 1
+		}
+		if *initializeQualification {
+			if err := initializeWaits(*qualificationDir, *dataDir, ceiling); err != nil {
+				return initializationFailure(os.Stderr, err)
+			}
+			return 0
+		}
+	}
 	// An old OSCAR compose omits the key flag. Keep alert ingestion running,
 	// while an explicitly empty key makes all silence mutations fail closed.
 	oscarSilenceKey := []byte{}
@@ -143,6 +165,15 @@ func run() int {
 		}
 	}
 
+	var oscarPersistenceKey []byte
+	if *oscarPersistenceKeyFile != "" {
+		var keyErr error
+		oscarPersistenceKey, keyErr = readOscarSilenceMutationKey(*oscarPersistenceKeyFile)
+		if keyErr != nil {
+			fmt.Fprintf(os.Stderr, "invalid OSCAR persistence key file: %v\n", keyErr)
+			return 1
+		}
+	}
 	oscarInhibitionKey := []byte{}
 	if *oscarInhibitionKeyFile != "" {
 		var keyErr error
@@ -289,6 +320,7 @@ func run() int {
 		ConnectMaxRequestBodyBytes:   *connectMaxRequestBodyBytes,
 		SilenceMutationKey:           oscarSilenceKey,
 		InhibitionKey:                oscarInhibitionKey,
+		PersistenceKey:               oscarPersistenceKey,
 		InhibitionObservations:       *oscarInhibitionObservations,
 		InhibitionObservationURL:     *oscarInhibitionObservationURL,
 		InhibitionObservationKeyFile: *oscarInhibitionObservationKeyFile,
@@ -322,6 +354,12 @@ func run() int {
 		Reload:     reload,
 	}
 
+	if qualificationSet {
+		if err := configureWaits(&opts, *qualificationDir, ceiling, *dynamicQualification); err != nil {
+			fmt.Fprintln(os.Stderr, "qualification startup refused: verify the retained volume, independent pins, private address and credentials")
+			return 1
+		}
+	}
 	if err := app.Run(ctx, opts); err != nil {
 		logger.Error("alertmanager exited with error", "err", err)
 		return 1

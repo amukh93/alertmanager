@@ -50,9 +50,11 @@ type ManagedMembership struct {
 type Alert struct {
 	model.Alert
 
+	vmClear              *[2]time.Time
 	ManualEpisode        string                                                      `json:"-"`
 	ManualStamp          string                                                      `json:"-"`
 	ManualTerminal       bool                                                        `json:"-"`
+	PersistenceReady     func() bool                                                 `json:"-"`
 	ManagedOperationKind string                                                      `json:"-"`
 	ManagedReceiver      bool                                                        `json:"-"`
 	ManagedMember        ManagedMembership                                           `json:"-"`
@@ -73,6 +75,20 @@ type Alert struct {
 	// Raw occurrence provenance exists only on notification copies whose EndsAt was cleared.
 	occurrenceEndsAt    time.Time
 	hasOccurrenceEndsAt bool
+}
+
+// MarkVMAlertClear preserves the submitted bounds before Merge adjusts them.
+// Called only for explicit clears from the authenticated VMAlert receiver.
+func (a *Alert) MarkVMAlertClear() {
+	a.vmClear = &[2]time.Time{a.StartsAt, a.EndsAt}
+}
+
+// RepeatsVMAlertClear compares sender content, excluding local receipt time.
+func (a *Alert) RepeatsVMAlertClear(old *Alert) bool {
+	return a.vmClear != nil && old.vmClear != nil &&
+		a.vmClear[0].Equal(old.vmClear[0]) && a.vmClear[1].Equal(old.vmClear[1]) &&
+		a.GeneratorURL == old.GeneratorURL && a.Labels.Equal(old.Labels) &&
+		a.Annotations.Equal(old.Annotations)
 }
 
 // New returns an Alert wrapping the given model.Alert. All Alerts must be

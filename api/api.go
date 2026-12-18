@@ -67,6 +67,8 @@ type Options struct {
 	// SilenceMutationKey enables OSCAR's native silence-write guard when set.
 	SilenceMutationKey      []byte
 	InhibitionKey           []byte
+	PersistenceKey          []byte
+	PersistenceDir          string
 	ManagedInhibition       *config.Coordinator
 	ConversionAdmissionKeys map[string][]byte
 	ConversionCallbackKey   []byte
@@ -218,6 +220,9 @@ func NewWithActionDialer(opts Options, dial apiv2.ActionDialer) (*API, error) {
 		return nil, err
 	}
 	v2.InstallConversionAdmission(opts.ConversionAdmissionKeys, opts.ConversionCallbackKey)
+	if err := v2.ConfigurePersistence(opts.ManagedInhibition, opts.PersistenceDir, opts.PersistenceKey, opts.InhibitionKey, opts.SilenceMutationKey, opts.ConversionCallbackKey); err != nil {
+		return nil, err
+	}
 	if err := v2.InstallManagedOwner(opts.ManagedOwnerScheme, opts.ManagedOwnerCA, opts.ManagedOwnerKeyFile, opts.ConversionAdmissionKeys, opts.ConversionCallbackKey); err != nil {
 		return nil, err
 	}
@@ -483,4 +488,22 @@ func (api *API) instrumentConnectHandler(mountPrefix string, procedures []string
 			otelhttp.NewHandler(h, label),
 		).ServeHTTP(w, r)
 	})
+}
+
+// ValidatePersistenceConfig checks pending and active policies before a receiver reload.
+func (api *API) ValidatePersistenceConfig(cfg *config.Config) error {
+	if api == nil || api.v2 == nil {
+		return nil
+	}
+	return api.v2.ValidatePersistenceConfig(cfg)
+}
+
+// QualificationConfig is supplied by a trusted embedded Alertmanager host.
+type QualificationConfig = apiv2.QualificationConfig
+type QualificationRuntime = apiv2.QualificationRuntime
+
+// StartQualification must run before serving requests. Its private handlers
+// are intentionally absent from Register and the public listener.
+func (api *API) StartQualification(ctx context.Context, c QualificationConfig) (*QualificationRuntime, error) {
+	return api.v2.StartQualification(ctx, c)
 }

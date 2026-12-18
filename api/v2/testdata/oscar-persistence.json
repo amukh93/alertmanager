@@ -1,0 +1,257 @@
+{
+  "check": {
+    "source": "direct",
+    "incarnation": "00000000-0000-4000-8000-000000000012",
+    "fingerprint": "3365cb8af4592522",
+    "starts_at": "2026-12-12T09:00:00.0000001Z",
+    "term": 1,
+    "generation": 1,
+    "revision": 1,
+    "digest": "8d71f8cf954a4635ce2ae0194a1a616b79dba263cb14d7b1689889c83a1ce451"
+  },
+  "events": [
+    {
+      "operation": "reserve",
+      "term": 1,
+      "receipt_id": "00000000-0000-4000-8000-000000000011",
+      "incarnation": "00000000-0000-4000-8000-000000000012",
+      "source": "direct",
+      "episode_key": "",
+      "generation": 1,
+      "fingerprint": "3365cb8af4592522",
+      "starts_at": "2026-12-12T09:00:00.0000001Z",
+      "alert": {
+        "labels": {
+          "alertname": "CPU",
+          "severity": "major"
+        },
+        "annotations": null,
+        "startsAt": "2026-12-12T09:00:00.0000001Z",
+        "endsAt": "2026-12-12T12:00:00.0000001Z",
+        "generatorURL": ""
+      },
+      "resolved": false,
+      "silenced": false,
+      "inhibited": false,
+      "persistence": {
+        "revision": 1,
+        "digest": "8d71f8cf954a4635ce2ae0194a1a616b79dba263cb14d7b1689889c83a1ce451",
+        "admitted_at": "2026-12-12T10:00:00.0000001Z",
+        "pending": [
+          {
+            "action": "email",
+            "admitted_at": "2026-12-12T10:00:00.0000001Z",
+            "eligible_at": "2026-12-12T10:15:00.0000001Z",
+            "revision": 1,
+            "rule_ids": [
+              "00000000-0000-4000-8000-000000000001"
+            ]
+          },
+          {
+            "action": "ticket",
+            "admitted_at": "2026-12-12T10:00:00.0000001Z",
+            "eligible_at": "2026-12-12T10:30:00.0000001Z",
+            "revision": 1,
+            "rule_ids": [
+              "00000000-0000-4000-8000-000000000001",
+              "00000000-0000-4000-8000-000000000002"
+            ]
+          }
+        ],
+        "unknown": false,
+        "rules": [
+          {
+            "id": "00000000-0000-4000-8000-000000000001",
+            "name": "CPU",
+            "matchers": [
+              {
+                "label": "alertname",
+                "operator": "=",
+                "value": "CPU"
+              }
+            ],
+            "actions": [
+              "email",
+              "ticket"
+            ],
+            "duration_seconds": 900,
+            "critical_confirmed": false
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000002",
+            "name": "CPU ticket",
+            "matchers": [
+              {
+                "label": "alertname",
+                "operator": "=",
+                "value": "CPU"
+              }
+            ],
+            "actions": [
+              "ticket"
+            ],
+            "duration_seconds": 1800,
+            "critical_confirmed": false
+          }
+        ]
+      }
+    },
+    {
+      "operation": "commit",
+      "term": 1,
+      "receipt_id": "00000000-0000-4000-8000-000000000011",
+      "incarnation": "00000000-0000-4000-8000-000000000012",
+      "source": "direct",
+      "episode_key": "",
+      "generation": 1,
+      "fingerprint": "3365cb8af4592522",
+      "starts_at": "2026-12-12T09:00:00.0000001Z",
+      "alert": {
+        "labels": {
+          "alertname": "CPU",
+          "severity": "major"
+        },
+        "annotations": null,
+        "startsAt": "2026-12-12T09:00:00.0000001Z",
+        "endsAt": "2026-12-12T12:00:00.0000001Z",
+        "generatorURL": ""
+      },
+      "resolved": false,
+      "silenced": false,
+      "inhibited": false,
+      "persistence": {
+        "revision": 1,
+        "digest": "8d71f8cf954a4635ce2ae0194a1a616b79dba263cb14d7b1689889c83a1ce451",
+        "admitted_at": "2026-12-12T10:00:00.0000001Z",
+        "pending": [
+          {
+            "action": "email",
+            "admitted_at": "2026-12-12T10:00:00.0000001Z",
+            "eligible_at": "2026-12-12T10:15:00.0000001Z",
+            "revision": 1,
+            "rule_ids": [
+              "00000000-0000-4000-8000-000000000001"
+            ]
+          },
+          {
+            "action": "ticket",
+            "admitted_at": "2026-12-12T10:00:00.0000001Z",
+            "eligible_at": "2026-12-12T10:30:00.0000001Z",
+            "revision": 1,
+            "rule_ids": [
+              "00000000-0000-4000-8000-000000000001",
+              "00000000-0000-4000-8000-000000000002"
+            ]
+          }
+        ],
+        "unknown": false,
+        "rules": [
+          {
+            "id": "00000000-0000-4000-8000-000000000001",
+            "name": "CPU",
+            "matchers": [
+              {
+                "label": "alertname",
+                "operator": "=",
+                "value": "CPU"
+              }
+            ],
+            "actions": [
+              "email",
+              "ticket"
+            ],
+            "duration_seconds": 900,
+            "critical_confirmed": false
+          },
+          {
+            "id": "00000000-0000-4000-8000-000000000002",
+            "name": "CPU ticket",
+            "matchers": [
+              {
+                "label": "alertname",
+                "operator": "=",
+                "value": "CPU"
+              }
+            ],
+            "actions": [
+              "ticket"
+            ],
+            "duration_seconds": 1800,
+            "critical_confirmed": false
+          }
+        ]
+      }
+    }
+  ],
+  "result": {
+    "silenced": false,
+    "inhibited": false,
+    "resolved": false,
+    "persistence": {
+      "revision": 1,
+      "digest": "8d71f8cf954a4635ce2ae0194a1a616b79dba263cb14d7b1689889c83a1ce451",
+      "admitted_at": "2026-12-12T10:00:00.0000001Z",
+      "pending": [
+        {
+          "action": "email",
+          "admitted_at": "2026-12-12T10:00:00.0000001Z",
+          "eligible_at": "2026-12-12T10:15:00.0000001Z",
+          "revision": 1,
+          "rule_ids": [
+            "00000000-0000-4000-8000-000000000001"
+          ]
+        },
+        {
+          "action": "ticket",
+          "admitted_at": "2026-12-12T10:00:00.0000001Z",
+          "eligible_at": "2026-12-12T10:30:00.0000001Z",
+          "revision": 1,
+          "rule_ids": [
+            "00000000-0000-4000-8000-000000000001",
+            "00000000-0000-4000-8000-000000000002"
+          ]
+        }
+      ],
+      "unknown": false,
+      "rules": [
+        {
+          "id": "00000000-0000-4000-8000-000000000001",
+          "name": "CPU",
+          "matchers": [
+            {
+              "label": "alertname",
+              "operator": "=",
+              "value": "CPU"
+            }
+          ],
+          "actions": [
+            "email",
+            "ticket"
+          ],
+          "duration_seconds": 900,
+          "critical_confirmed": false
+        },
+        {
+          "id": "00000000-0000-4000-8000-000000000002",
+          "name": "CPU ticket",
+          "matchers": [
+            {
+              "label": "alertname",
+              "operator": "=",
+              "value": "CPU"
+            }
+          ],
+          "actions": [
+            "ticket"
+          ],
+          "duration_seconds": 1800,
+          "critical_confirmed": false
+        }
+      ]
+    },
+    "eligible_actions": [
+      "email"
+    ],
+    "elapsed_seconds": 900
+  }
+}

@@ -32,6 +32,7 @@ type GetOscarAlertsPageURL struct {
 	Active           *string
 	BaseFilter       *string
 	Column           *string
+	DeliveryControls *string
 	Filter           []string
 	GridFilter       *string
 	Inhibited        *string
@@ -101,6 +102,14 @@ func (o *GetOscarAlertsPageURL) Build() (*url.URL, error) {
 	}
 	if columnQ != "" {
 		qs.Set("column", columnQ)
+	}
+
+	var deliveryControlsQ string
+	if o.DeliveryControls != nil {
+		deliveryControlsQ = *o.DeliveryControls
+	}
+	if deliveryControlsQ != "" {
+		qs.Set("delivery_controls", deliveryControlsQ)
 	}
 
 	var filterIR []string

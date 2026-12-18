@@ -117,6 +117,9 @@ func (r *reloader) groups(ctx context.Context, routeFilter func(*dispatch.Route)
 // previously active configuration — event recorder, inhibitor, dispatcher
 // and tracing — fully intact.
 func (r *reloader) reload(conf *config.Config) error {
+	if err := r.apih.ValidatePersistenceConfig(conf); err != nil {
+		return err
+	}
 	// configLogger tags messages emitted by the reload itself; subsystem
 	// constructors get the base logger and apply their own component tag.
 	configLogger := r.logger.With("component", "configuration")

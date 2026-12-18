@@ -83,7 +83,34 @@ func managedSize(a *alert.Alert) int {
 // ApplyManaged replaces every currently owned problem in one provider commit.
 // A nil incoming alert retires the problems fenced by an operator close.
 func (a *Alerts) ApplyManaged(ctx context.Context, owner string, incoming *alert.Alert, stamp provider.ManagedStamp, validate func() error) error {
-	return a.applyOrdered(ctx, owner, incoming, stamp, nil, false, validate)
+	if a.admission == nil || incoming == nil {
+		return a.applyOrdered(ctx, owner, incoming, stamp, nil, false, validate)
+	}
+	receipt, err := a.admission(ctx, incoming)
+	if err != nil {
+		return err
+	}
+	if receipt.Ready != nil {
+		copy := *incoming
+		copy.PersistenceReady = receipt.Ready
+		incoming = &copy
+	}
+	err = a.applyOrdered(ctx, owner, incoming, stamp, nil, false, func() error {
+		if err := validate(); err != nil {
+			return err
+		}
+		if receipt.Accept != nil {
+			return receipt.Accept(incoming)
+		}
+		return nil
+	})
+	if receipt.Complete != nil {
+		if err != nil {
+			incoming = nil
+		}
+		err = errors.Join(err, receipt.Complete(incoming))
+	}
+	return err
 }
 
 // ApplyManual installs an admitted manual publication under its exact preceding stamp.

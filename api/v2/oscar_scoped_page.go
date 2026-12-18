@@ -120,8 +120,9 @@ type scopeWire struct {
 }
 
 type pageScope struct {
-	unrestricted bool
-	allow, deny  []oscarGridModel
+	qualification bool
+	unrestricted  bool
+	allow, deny   []oscarGridModel
 }
 
 func (s scopeWire) compile() (*pageScope, error) {
@@ -185,7 +186,7 @@ func (s scopeWire) compile() (*pageScope, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &pageScope{s.Unrestricted, allow, deny}, nil
+	return &pageScope{unrestricted: s.Unrestricted, allow: allow, deny: deny}, nil
 }
 
 func (s *pageScope) matches(source *alert.Alert, fold *oscarCaseFolder) bool {
@@ -215,6 +216,10 @@ func (s *pageScope) matches(source *alert.Alert, fold *oscarCaseFolder) bool {
 }
 
 func (api *API) scopedPageRoutes(next http.Handler, key []byte) http.Handler {
+	return api.scopedPageReader(next, key, false)
+}
+
+func (api *API) scopedPageReader(next http.Handler, key []byte, private bool) http.Handler {
 	inFlight := make(chan struct{}, 8)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != scopedPagePath {
@@ -312,7 +317,7 @@ func (api *API) scopedPageRoutes(next http.Handler, key []byte) http.Handler {
 			Scope   scopeWire  `json:"scope"`
 			Query   url.Values `json:"query"`
 		}
-		if !validScopeEscapes(raw) || !decodeAction(raw, &body) || body.Version != 1 || body.Query == nil {
+		if !validScopeEscapes(raw) || !decodeAction(raw, &body) || (body.Version != 1 && (body.Version != 2 || !private || api.qualificationRead == nil)) || body.Query == nil {
 			w.WriteHeader(400)
 			return
 		}
@@ -327,9 +332,10 @@ func (api *API) scopedPageRoutes(next http.Handler, key []byte) http.Handler {
 			w.WriteHeader(400)
 			return
 		}
+		policy.qualification = body.Version == 2
 		result := api.oscarAlertsPage(ops.GetOscarAlertsPageParams{HTTPRequest: r}, body.Query, policy)
 		if _, ok := result.(*ops.GetOscarAlertsPageOK); ok {
-			w.Header().Set("X-Oscar-Scoped-Page-Version", "1")
+			w.Header().Set("X-Oscar-Scoped-Page-Version", strconv.Itoa(body.Version))
 		}
 		w.Header().Set("Content-Type", "application/json")
 		result.WriteResponse(w, runtime.JSONProducer())

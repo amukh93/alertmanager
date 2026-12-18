@@ -44,7 +44,9 @@ var tracer = tracing.NewTracer("github.com/prometheus/alertmanager/provider/mem"
 
 // Alerts gives access to a set of alerts. All methods are goroutine-safe.
 type Alerts struct {
-	cancel context.CancelFunc
+	cancel    context.CancelFunc
+	admission provider.PersistenceAdmission
+	expire    func(*alert.Alert)
 
 	mtx         sync.Mutex
 	stamps      map[string]provider.ManagedStamp
@@ -362,6 +364,9 @@ func (a *Alerts) gc() {
 	for i, alrt := range deleted {
 		ff[i] = alrt.Fingerprint()
 		a.callback.PostDelete(alrt)
+		if a.expire != nil {
+			a.expire(alrt)
+		}
 	}
 	a.callback.PostGC(ff)
 }
@@ -507,24 +512,62 @@ func (a *Alerts) Get(fp model.Fingerprint) (*alert.Alert, error) {
 	return a.alerts.Get(fp)
 }
 
+// SetPersistence installs lifecycle hooks during bootstrap, before accepting input.
+func (a *Alerts) SetPersistence(begin provider.PersistenceAdmission, expire func(*alert.Alert)) {
+	a.mtx.Lock()
+	defer a.mtx.Unlock()
+	a.admission, a.expire = begin, expire
+}
+
+type persistenceContext struct{}
+
 // Put adds the given alert to the set.
 func (a *Alerts) Put(ctx context.Context, alerts ...*alert.Alert) error {
 	if stream := a.handoff.Load(); stream != nil {
+		var failures error
 		for _, incoming := range alerts {
+			var receipt provider.PersistenceReceipt
+			var err error
+			if a.admission != nil {
+				receipt, err = a.admission(ctx, incoming)
+				if err != nil {
+					failures = errors.Join(failures, err)
+					continue
+				}
+			}
+			if receipt.Ready != nil {
+				copy := *incoming
+				copy.PersistenceReady = receipt.Ready
+				incoming = &copy
+			}
 			if err := stream.acquire(ctx, a.shutdown); err != nil {
+				if receipt.Complete != nil {
+					err = errors.Join(err, receipt.Complete(nil))
+				}
 				return err
 			}
 			a.mtx.Lock()
 			var messages []*provider.Alert
-			err := a.putLocked(ctx, &messages, incoming)
+			memberCtx := ctx
+			if receipt.Accept != nil {
+				memberCtx = context.WithValue(ctx, persistenceContext{}, receipt.Accept)
+			}
+			err = a.putLocked(memberCtx, &messages, incoming)
 			targets := a.subscribers()
 			a.mtx.Unlock()
 			a.drain(stream, targets, messages)
+			if receipt.Complete != nil {
+				var stored *alert.Alert
+				if len(messages) == 1 {
+					stored = messages[0].Data
+				}
+				err = errors.Join(err, receipt.Complete(stored))
+			}
 			if err != nil {
-				return err
+				failures = errors.Join(failures, err)
 			}
 		}
-		return nil
+		return failures
 	}
 	wait := time.Now()
 	a.mtx.Lock()
@@ -555,6 +598,12 @@ func (a *Alerts) putLocked(ctx context.Context, messages *[]*provider.Alert, ale
 		// Check that there's an alert existing within the store before
 		// trying to merge.
 		if old, err := a.alerts.Get(fp); err == nil {
+			// An identical private clear must leave the published source intact.
+			// Replacing it invalidates a concurrent terminal dispatch. Only a
+			// stored explicit clear proves success, never an expired firing.
+			if alrt.RepeatsVMAlertClear(old) {
+				continue
+			}
 			// Ignore explicit clears from disjoint earlier intervals before any side effects.
 			if !alrt.Timeout && alrt.Resolved() && alrt.EndsAt.Before(old.StartsAt) {
 				continue
@@ -581,7 +630,13 @@ func (a *Alerts) storeLocked(ctx context.Context, messages *[]*provider.Alert, a
 		return
 	}
 
-	if err := a.alerts.Set(alrt); err != nil {
+	var err error
+	if accept, ok := ctx.Value(persistenceContext{}).(func(*alert.Alert) error); ok {
+		err = a.alerts.SetBatch([]*alert.Alert{alrt}, func() error { return accept(alrt) })
+	} else {
+		err = a.alerts.Set(alrt)
+	}
+	if err != nil {
 		a.logger.Warn("error on set alert", "alertname", alrt.Name(), "err", err)
 		if errors.Is(err, store.ErrLimited) {
 			labels := []string{}

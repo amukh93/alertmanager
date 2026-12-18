@@ -322,6 +322,9 @@ func (a *nativeActions) currentLocked(g *actionGraph, s *alert.Alert) bool {
 	if a.recovery == nil {
 		return true
 	}
+	if g == nil {
+		return false
+	}
 	epoch, _ := a.recovery.RecoveryState()
 	r := a.residents[residentKey(s.ActionOwner(), s)]
 	return g.published && epoch != 0 && g.epoch == epoch && r != nil && r.source == s && !r.unknown && r.epoch == epoch
@@ -702,6 +705,9 @@ func (f *entryTransition) limit(t time.Time) {
 func (a *nativeActions) finalPublication(g *actionGraph, members []*alert.Alert, contacts []ordinaryContact, active map[*alert.Alert]bool, fence entryTransition, enter func()) bool {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
+	if a.recovery != nil && g == nil {
+		return false
+	}
 	var signed, legacy, cohortIssued bool
 	for i, m := range members {
 		if !active[m] {
