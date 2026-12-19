@@ -686,7 +686,10 @@ func (a *nativeActions) prepare(ctx context.Context, g *actionGraph, receiver, n
 		if c.p.State != "firing" {
 			source := m.ProviderSource()
 			terminal := c.p.State == "resolved" || source.Resolved() || source.ManagedReceiver && source.ManagedOperationKind == "clear"
-			if !resume && (terminal && !groupDue || !terminal && !subsetDue) {
+			// An escalation reaches the receiver itself and moves the alert to another group, whose log may not hold it.
+			// Always send its resolve; OSCAR admits one per receiver and episode (OSC-1403).
+			raised := c.p.State == "resolved" && c.p.SeverityRevision > 0 && unacknowledged(m)
+			if !resume && !raised && (terminal && !groupDue || !terminal && !subsetDue) {
 				delete(contacts, m)
 				continue
 			}
@@ -742,9 +745,6 @@ func (a *nativeActions) prepare(ctx context.Context, g *actionGraph, receiver, n
 		var entries []ordinaryContact
 		var ordinaryAcceptance bool
 		var providerProgress bool
-		// OSCAR confirmed this contact in another group, as an escalation does when it moves the alert here
-		// (OSC-1403). Log it as firing in this group too, or dedup drops its later resolve as never notified.
-		joinedCovered := func(m *alert.Alert) bool { return !m.Resolved() && unacknowledged(m) }
 		for _, m := range sent {
 			if _, ok := contacts[m]; !ok {
 				continue
@@ -758,7 +758,6 @@ func (a *nativeActions) prepare(ctx context.Context, g *actionGraph, receiver, n
 		if i.prepared != nil && len(candidates) > 1 && slices.ContainsFunc(candidates, func(m *alert.Alert) bool { return contacts[m].pass == nil }) {
 			var completed []*alert.Alert
 			candidates, completed = a.inspectCohort(ctx, g, i, contacts, candidates, hold)
-			completed = slices.DeleteFunc(completed, func(m *alert.Alert) bool { return !m.Resolved() && !joinedCovered(m) })
 			accepted = append(accepted, completed...)
 			ordinaryAcceptance = len(completed) > 0
 		}
@@ -835,14 +834,14 @@ func (a *nativeActions) prepare(ctx context.Context, g *actionGraph, receiver, n
 					delete(contacts, m)
 					continue
 				}
-				if admissions[n].Completed || admissions[n].Covered && joinedCovered(m) {
+				if admissions[n].Completed {
 					accepted = append(accepted, m)
 					ordinaryAcceptance = true
 				}
 				if admissions[n].Covered || admissions[n].Completed {
 					k := ledgerKeyFor(ctx, receiver, name, index, m)
 					g.ledger.settled(k, epoch, admissions[n].Completed)
-					if until := admissions[n].CoveredUntil; admissions[n].Covered && !until.IsZero() && !joinedCovered(m) { // ask again until it is logged
+					if until := admissions[n].CoveredUntil; admissions[n].Covered && !until.IsZero() {
 						g.ledger.cover(k, epoch, snapOf(request.Projection, m, start), until, version)
 					}
 					delete(contacts, m)
@@ -874,10 +873,7 @@ func (a *nativeActions) prepare(ctx context.Context, g *actionGraph, receiver, n
 				c, err = a.ordinaryContact(ctx, g, m, c)
 			}
 			if err != nil {
-				if err.Error() == "NATIVE_SUPPRESSED" && joinedCovered(m) {
-					accepted = append(accepted, m)
-					ordinaryAcceptance = true
-				} else if err.Error() != "NATIVE_SUPPRESSED" {
+				if err.Error() != "NATIVE_SUPPRESSED" {
 					if v2.TransientActionError(err) {
 						retry(m, contacts[m]) // the planned contact: a failed reserve returns a zero one
 					}
@@ -989,8 +985,7 @@ func (a *nativeActions) prepare(ctx context.Context, g *actionGraph, receiver, n
 }
 
 // inspectCohort removes ineligible members monotonically. Re-evaluate the
-// remaining group's rendered destination before creating any reservation. The second
-// result holds the members that OSCAR answered completed or covered.
+// remaining group's rendered destination before creating any reservation.
 func (a *nativeActions) inspectCohort(ctx context.Context, g *actionGraph, i actionIntegration, contacts map[*alert.Alert]ordinaryContact, members []*alert.Alert, hold func(*alert.Alert, error)) ([]*alert.Alert, []*alert.Alert) {
 	type observation struct {
 		member *alert.Alert
@@ -1048,8 +1043,9 @@ func (a *nativeActions) inspectCohort(ctx context.Context, g *actionGraph, i act
 			case "due":
 				due = append(due, m)
 				contacts[m] = c
-			case "completed", "covered":
+			case "completed":
 				completed = append(completed, m)
+			case "covered":
 			default:
 				hold(m, actionHeld)
 			}

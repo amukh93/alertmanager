@@ -1,9 +1,8 @@
 ## Unreleased — An escalated alert closes when its source clears it (OSC-1403)
 
-- Fixed: an escalation moves an alert to the notification group of its new severity. OSCAR answers that the
-  escalation already reached the receiver, so the group sent nothing and logged nothing. When the source then
-  cleared the alert, deduplication dropped the clear as never notified. A firing member that OSCAR answers as
-  covered is now logged in its group, so its clear is sent.
+- Fixed: an escalation reaches the receiver itself and moves the alert to the notification group of its new
+  severity. That group's log may not hold the alert, so deduplication dropped its clear as never notified. The
+  clear of an escalated alert is now always sent. OSCAR admits one clear per receiver and episode.
 - Needs the OSCAR change of the same issue, which keeps the raised severity on a closed episode. Install both
   together: with only the OSCAR change, clears of escalated alerts are lost.
 

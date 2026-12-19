@@ -75,10 +75,12 @@ func TestOscarEscalatedAlertResolves(t *testing.T) {
 	for name, tc := range map[string]struct {
 		receiver string
 		cohort   bool
+		settle   time.Duration // between the escalation and the clears; the group interval is 300ms
 	}{
-		"single reservation": {"incidentio_configs:\n  - alert_source_token: test", false},
-		"cohort admission":   {"incidentio_configs:\n  - alert_source_token: test", true},
-		"prepared receiver":  {"webhook_configs:\n  - max_alerts: 0", true},
+		"single reservation": {"incidentio_configs:\n  - alert_source_token: test", false, time.Second},
+		"cohort admission":   {"incidentio_configs:\n  - alert_source_token: test", true, time.Second},
+		"prepared receiver":  {"webhook_configs:\n  - max_alerts: 0", true, time.Second},
+		"cleared at once":    {"webhook_configs:\n  - max_alerts: 0", true, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			seen := make(chan string, 256)
@@ -172,7 +174,7 @@ func TestOscarEscalatedAlertResolves(t *testing.T) {
 				project(source[host], p)
 				require.NoError(t, a.PublishSource(t.Context(), p, source[host]))
 			}
-			time.Sleep(time.Second) // three flushes of the critical group
+			time.Sleep(tc.settle)
 			put("sibling", time.Now())
 			wait("resolved:sibling:major")
 
