@@ -1,11 +1,3 @@
-## Unreleased — An escalated alert closes when its source clears it (OSC-1403)
-
-- Fixed: the resolve of an escalated alert was held with `ACTION_RECONCILIATION_REQUIRED`, so OSCAR History kept
-  the alert firing. OSCAR removes the raised severity when an episode resolves, without a new severity revision.
-  The publication check now accepts that for a resolved episode. A firing episode whose raised severity changes
-  without a new revision is still held.
-- No wire, configuration or journal change. Rollback: the previous native image.
-
 ## Unreleased — An identical re-send after a closure opens the next generation (OSC-637)
 
 - Fixed: when an ordinary alert closed because no update arrived in time (the resolve timeout, or a sender's
