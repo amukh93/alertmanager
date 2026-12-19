@@ -488,7 +488,7 @@ func (a *nativeActions) installMemberLocked(g *actionGraph, r *actionResident, p
 		if p == nil || old.p.EpisodeRef.EpisodeID != p.EpisodeRef.EpisodeID || old.p.EpisodeRef.Generation > p.EpisodeRef.Generation ||
 			old.p.EpisodeRef.Generation == p.EpisodeRef.Generation && (old.p.EpisodeRef.VariantRevision > p.EpisodeRef.VariantRevision ||
 				old.p.LifecycleSeq > p.LifecycleSeq || old.p.SeverityRevision > p.SeverityRevision ||
-				old.p.SeverityRevision == p.SeverityRevision && old.p.Floor != p.Floor && p.State != "resolved" || old.p.LifecycleSeq == p.LifecycleSeq && old.p.State != p.State ||
+				old.p.SeverityRevision == p.SeverityRevision && old.p.Floor != p.Floor || old.p.LifecycleSeq == p.LifecycleSeq && old.p.State != p.State ||
 				old.p.State == "resolved" && p.State != "resolved") {
 			a.uncertainLocked(r)
 			a.retryLocked(g, r, actionHeld)

@@ -1,10 +1,11 @@
 ## Unreleased — An escalated alert closes when its source clears it (OSC-1403)
 
-- Fixed: the resolve of an escalated alert was held with `ACTION_RECONCILIATION_REQUIRED`, so OSCAR History kept
-  the alert firing. OSCAR removes the raised severity when an episode resolves, without a new severity revision.
-  The publication check now accepts that for a resolved episode. A firing episode whose raised severity changes
-  without a new revision is still held.
-- No wire, configuration or journal change. Rollback: the previous native image.
+- Fixed: an escalation moves an alert to the notification group of its new severity. OSCAR answers that the
+  escalation already reached the receiver, so the group sent nothing and logged nothing. When the source then
+  cleared the alert, deduplication dropped the clear as never notified. A firing member that OSCAR answers as
+  covered is now logged in its group, so its clear is sent.
+- Needs the OSCAR change of the same issue, which keeps the raised severity on a closed episode. Install both
+  together: with only the OSCAR change, clears of escalated alerts are lost.
 
 ## Unreleased — An identical re-send after a closure opens the next generation (OSC-637)
 
