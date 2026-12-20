@@ -9,7 +9,10 @@
 - Unchanged: durations shorter than `resolve_timeout` or longer than 365 days, posts with their own end time or
   marker, clear posts (clear severity or `is_resolution=true`), alerts without a marker or with an unreadable one,
   alerts that already ended (the repeat starts a new alert as before), managed-owned fingerprints, and every other
-  merge. No alert ends earlier than before.
+  merge. No alert ends earlier than before; a later end that is already stored still wins.
+- Known limit (this branch only): posts admitted by native persistence keep the old behaviour, because their renewal
+  lease must equal the stored end. With persistence on (managed receivers), that can be most alerts. Follow-up
+  OSC-1488. Release branches 26.4 and candidate/26.4.7 have no native persistence and are not affected.
 - No configuration change. Needs no OSCAR change; works with OSCAR 26.4.6 and later.
 
 ## Unreleased — An escalated alert closes when its source clears it (OSC-1403)

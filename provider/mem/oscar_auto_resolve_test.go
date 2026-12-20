@@ -238,3 +238,15 @@ func TestPersistenceAdmittedRepeatIsLeftAsBefore(t *testing.T) {
 	require.Equal(t, start.Add(24*time.Hour), stored.EndsAt, "unchanged upstream merge")
 	require.Equal(t, time.Duration(0), stored.AutoResolveAfter)
 }
+
+// Code review r1 F3: a stored later sender end still wins over the inherited clock (26.4.6 result).
+func TestStoredLaterSenderEndStillWins(t *testing.T) {
+	alerts := storeOf(t)
+	start := time.Now().Add(-time.Minute).Truncate(time.Second)
+	put(t, alerts, post(start, start, start.Add(24*time.Hour), model.LabelSet{AutoResolveAnnotation: "24h"}))
+	stamped := start.Add(10 * time.Second)
+	put(t, alerts, post(stamped, stamped, stamped.Add(2*time.Hour), model.LabelSet{AutoResolveAnnotation: "2h"}))
+	at := start.Add(20 * time.Second)
+	stored := put(t, alerts, post(at, at, time.Time{}, nil))
+	require.Equal(t, start.Add(24*time.Hour), stored.EndsAt)
+}
