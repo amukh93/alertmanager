@@ -1,3 +1,17 @@
+## Unreleased — A repeat without an end time keeps an auto-resolve alarm's own clock (OSC-1463, OSC-1405)
+
+- Fixed: an alert that an OSCAR receiver stamped with `auto_resolve_after` (for example an AT&T Netcool expiry or
+  cleaner time) ended one `resolve_timeout` (1 h) after two repeats that came without an end time (rule switched
+  off, rule no longer matching, or rule lookup failed), and its resolve lost the marker. Such a repeat of an alert
+  that is still active now restarts the alert's own clock: the end is the repeat's time plus the stored duration
+  (kept internally for later repeats; the post's annotations are not changed). OSCAR closes an episode that had the
+  marker at that time as `auto_resolve`. This is Netcool's expiry rule: last repeat plus the row's own time.
+- Unchanged: durations shorter than `resolve_timeout` or longer than 365 days, posts with their own end time or
+  marker, clear posts (clear severity or `is_resolution=true`), alerts without a marker or with an unreadable one,
+  alerts that already ended (the repeat starts a new alert as before), managed-owned fingerprints, and every other
+  merge. No alert ends earlier than before.
+- No configuration change. Needs no OSCAR change; works with OSCAR 26.4.6 and later.
+
 ## Unreleased — An escalated alert closes when its source clears it (OSC-1403)
 
 - Fixed: an escalation reaches the receiver itself and moves the alert to the notification group of its new

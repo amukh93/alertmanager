@@ -65,6 +65,10 @@ type Alert struct {
 	// separate from Timeout, whose existing value controls native merge behavior.
 	EndTimeSource  EndTimeSource
 	ResolveTimeout time.Duration
+	// AutoResolveAfter is the auto-resolve duration an unstamped repeat inherited from the
+	// stored alert (OSC-1463). Internal only: it is never sent, and the post's annotations
+	// stay as the sender wrote them.
+	AutoResolveAfter time.Duration
 
 	// The fingerprint of Labels, computed once by New. The labels must not
 	// be modified after construction.

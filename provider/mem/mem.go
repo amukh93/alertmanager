@@ -603,6 +603,9 @@ func (a *Alerts) putLocked(ctx context.Context, messages *[]*provider.Alert, ale
 				continue
 			}
 			existing = true
+			if ctx.Value(persistenceContext{}) == nil {
+				keepAutoResolveClock(old, alrt)
+			}
 
 			// Merge alerts if there is an overlap in activity range.
 			if (alrt.EndsAt.After(old.StartsAt) && alrt.EndsAt.Before(old.EndsAt)) ||
