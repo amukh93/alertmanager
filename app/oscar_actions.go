@@ -686,7 +686,10 @@ func (a *nativeActions) prepare(ctx context.Context, g *actionGraph, receiver, n
 		if c.p.State != "firing" {
 			source := m.ProviderSource()
 			terminal := c.p.State == "resolved" || source.Resolved() || source.ManagedReceiver && source.ManagedOperationKind == "clear"
-			if !resume && (terminal && !groupDue || !terminal && !subsetDue) {
+			// An escalation reaches the receiver itself and moves the alert to another group, whose log may not hold it.
+			// Always send its resolve; OSCAR admits one per receiver and episode (OSC-1403).
+			raised := c.p.State == "resolved" && c.p.SeverityRevision > 0 && unacknowledged(m)
+			if !resume && !raised && (terminal && !groupDue || !terminal && !subsetDue) {
 				delete(contacts, m)
 				continue
 			}
