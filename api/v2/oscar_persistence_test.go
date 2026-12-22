@@ -622,7 +622,9 @@ func TestPersistenceOutageRefreshAndClearAC4(t *testing.T) {
 		}
 		return nil
 	}
-	require.ErrorIs(t, api.syncPersistence(t.Context(), 1, 1), errReplayPending)
+	require.NoError(t, api.syncPersistence(t.Context(), 1, 1))
+	require.Equal(t, []bool{false}, accepted)
+	require.Equal(t, "unconfirmed", p.records[identity(a)].Operation)
 	require.NoError(t, api.syncPersistence(t.Context(), 1, 1))
 	require.Equal(t, []bool{false, true}, accepted)
 	require.Equal(t, "commit", p.records[identity(a)].Operation)

@@ -1,0 +1,596 @@
+// Copyright The Prometheus Authors
+// Licensed under the Apache License, Version 2.0.
+
+package v2
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/common/model"
+	"github.com/prometheus/common/promslog"
+	"github.com/stretchr/testify/require"
+
+	"github.com/prometheus/alertmanager/alert"
+	"github.com/prometheus/alertmanager/eventrecorder"
+	"github.com/prometheus/alertmanager/provider/mem"
+)
+
+type refusalRow struct {
+	current, reservation *persistenceEvent
+}
+
+// refusalOwner applies the refusal rules of the OSCAR owner (native_persistence.transition).
+type refusalOwner struct {
+	mu       sync.Mutex
+	term     int64
+	rows     map[string]*refusalRow
+	requests int
+	delay    time.Duration
+	// before runs outside the lock and can answer in place of the owner. Status -1 drops the connection.
+	before func(persistenceEvent) int
+}
+
+func sameEvent(a *persistenceEvent, b persistenceEvent) bool {
+	if a == nil {
+		return false
+	}
+	strip := func(e persistenceEvent) map[string]any {
+		e.Operation, e.Term = "", 0
+		data, _ := json.Marshal(e)
+		var m map[string]any
+		_ = json.Unmarshal(data, &m)
+		return m
+	}
+	return reflect.DeepEqual(strip(*a), strip(b))
+}
+
+func (o *refusalOwner) apply(e persistenceEvent) int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.requests++
+	if e.Term != o.term {
+		return http.StatusConflict
+	}
+	if e.Operation == "wake" {
+		return http.StatusOK
+	}
+	if !managedUUID.MatchString(e.Incarnation) || e.Generation < 1 {
+		return http.StatusUnprocessableEntity
+	}
+	row := o.rows[e.Incarnation]
+	if row == nil {
+		if e.Operation == "cancel" {
+			return http.StatusOK
+		}
+		if e.Operation != "reserve" || e.Resolved {
+			return http.StatusConflict
+		}
+		for _, other := range o.rows {
+			held := other.current
+			if held == nil {
+				held = other.reservation
+			}
+			if held != nil && held.Fingerprint == e.Fingerprint && held.StartsAt.Equal(e.StartsAt) && held.EpisodeKey == e.EpisodeKey {
+				return http.StatusConflict
+			}
+		}
+		row = &refusalRow{}
+	}
+	if sameEvent(row.current, e) && e.Operation != "cancel" {
+		return http.StatusOK
+	}
+	if row.current != nil && (row.current.Resolved || e.Generation <= row.current.Generation) {
+		return http.StatusConflict
+	}
+	switch e.Operation {
+	case "reserve", "cancel":
+		if row.reservation != nil && !sameEvent(row.reservation, e) {
+			return http.StatusConflict
+		}
+		row.reservation = nil
+		if e.Operation == "reserve" {
+			row.reservation = &e
+		} else if row.current == nil {
+			delete(o.rows, e.Incarnation)
+			return http.StatusOK
+		}
+	default:
+		if row.reservation == nil {
+			return http.StatusConflict
+		}
+		reserved := *row.reservation
+		reserved.Alert = e.Alert
+		if !sameEvent(&reserved, e) {
+			return http.StatusConflict
+		}
+		row.current, row.reservation = &e, nil
+	}
+	o.rows[e.Incarnation] = row
+	return http.StatusOK
+}
+
+func (o *refusalOwner) reservations() (n int) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for _, row := range o.rows {
+		if row.reservation != nil {
+			n++
+		}
+	}
+	return n
+}
+
+func (o *refusalOwner) serve(r *http.Request) (*http.Response, error) {
+	data, err := io.ReadAll(r.Body)
+	if err != nil {
+		return nil, err
+	}
+	time.Sleep(o.delay)
+	reply := func(status int, body any) (*http.Response, error) {
+		data, err := json.Marshal(body)
+		return &http.Response{StatusCode: status, Body: io.NopCloser(bytes.NewReader(data))}, err
+	}
+	var e persistenceEvent
+	if err := json.Unmarshal(data, &e); err != nil {
+		return nil, err
+	}
+	if e.Operation == "recover" {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		page := struct {
+			Accepted              bool
+			Term                  int64
+			Records, Reservations []persistenceEvent
+		}{Accepted: true, Term: o.term}
+		for _, row := range o.rows {
+			if row.current != nil && !row.current.Resolved {
+				current := *row.current
+				current.Term = o.term
+				page.Records = append(page.Records, current)
+			}
+			if row.reservation != nil {
+				page.Reservations = append(page.Reservations, *row.reservation)
+			}
+		}
+		return reply(http.StatusOK, page)
+	}
+	if o.before != nil {
+		if status := o.before(e); status < 0 {
+			return nil, errors.New("connection closed")
+		} else if status != 0 {
+			return reply(status, map[string]string{"detail": "test"})
+		}
+	}
+	status := o.apply(e)
+	return reply(status, map[string]any{"accepted": status == http.StatusOK})
+}
+
+type refusalRig struct {
+	*testing.T
+	api   *API
+	owner *refusalOwner
+	log   *bytes.Buffer
+}
+
+func newRefusalRig(t *testing.T) *refusalRig {
+	t.Helper()
+	log := &bytes.Buffer{}
+	logger := promslog.New(&promslog.Config{Writer: log})
+	owner := &refusalOwner{term: 1, rows: map[string]*refusalRow{}}
+	client := managedTestClient(t, "http", "")
+	client.http.Transport = ownerTransport(owner.serve)
+	store, err := mem.NewAlerts(t.Context(), time.Hour, 0, nil, promslog.NewNopLogger(), eventrecorder.NopRecorder(), prometheus.NewRegistry(), nil)
+	require.NoError(t, err)
+	t.Cleanup(store.Close)
+	p := newPersistence(t.TempDir())
+	p.verified = false
+	api := &API{alerts: store, logger: logger, persistence: p, managedOwner: &managedOwner{client: client}}
+	p.current = store.Get
+	p.send = api.sendPersistence
+	return &refusalRig{t, api, owner, log}
+}
+
+func refusalAlert(name string) *alert.Alert {
+	now := time.Now().UTC()
+	return alert.New(model.Alert{Labels: model.LabelSet{"alertname": model.LabelValue(name)}, StartsAt: now.Add(-time.Hour), EndsAt: now.Add(time.Hour)}, now, false)
+}
+
+func refusalEvent(n int, name string, generation int64, resolved bool) persistenceEvent {
+	a := refusalAlert(name)
+	a.StartsAt = a.StartsAt.Truncate(time.Hour)
+	if resolved {
+		a.EndsAt = time.Now().UTC().Add(-time.Minute)
+	}
+	return persistenceEvent{
+		Operation: "commit", ReceiptID: fmt.Sprintf("00000000-0000-4000-8000-%012d", n), Incarnation: fmt.Sprintf("10000000-0000-4000-8000-%012d", n),
+		Source: "direct", Generation: generation, Fingerprint: a.Fingerprint().String(), StartsAt: a.StartsAt, Alert: a.Alert, Resolved: resolved,
+		Persistence: persistenceDecision{AdmittedAt: a.StartsAt, Unknown: true, Pending: []persistenceAction{}},
+	}
+}
+
+// refusedFile leaves the file of a repeated clear, which the owner has already closed.
+func (r *refusalRig) refusedFile(n int) persistenceEvent {
+	r.Helper()
+	closed := refusalEvent(n, fmt.Sprintf("Refused%d", n), 7, true)
+	r.owner.rows[closed.Incarnation] = &refusalRow{current: &closed}
+	again := closed
+	again.ReceiptID = fmt.Sprintf("20000000-0000-4000-8000-%012d", n)
+	again.Generation = 8
+	require.NoError(r, r.api.persistence.journal(again))
+	return again
+}
+
+func (r *refusalRig) validFile(n int) persistenceEvent {
+	r.Helper()
+	e := refusalEvent(n, fmt.Sprintf("Valid%d", n), 1, false)
+	require.NoError(r, r.api.persistence.journal(e))
+	return e
+}
+
+func (r *refusalRig) sync() error { return r.api.syncPersistence(r.Context(), 1, r.owner.term) }
+
+func (r *refusalRig) open() bool {
+	r.api.persistence.mu.RLock()
+	defer r.api.persistence.mu.RUnlock()
+	return r.api.persistence.term > 0
+}
+
+func (r *refusalRig) aside(e persistenceEvent) string {
+	return filepath.Join(r.api.persistence.dir, "refused", e.ReceiptID+".json")
+}
+
+func (r *refusalRig) active() []string {
+	r.Helper()
+	files, err := filepath.Glob(filepath.Join(r.api.persistence.dir, "persistence-*.json"))
+	require.NoError(r, err)
+	return files
+}
+
+func (r *refusalRig) idle() bool {
+	return !r.api.persistence.debt.Load() && r.api.persistence.scan == nil
+}
+
+// post runs one admission the way the provider does.
+func (r *refusalRig) post(a *alert.Alert) error {
+	receipt, err := r.api.persistence.begin(r.Context(), a)
+	if err != nil {
+		return err
+	}
+	if receipt.Accept != nil {
+		if err := receipt.Accept(a); err != nil {
+			return err
+		}
+	}
+	return receipt.Complete(a)
+}
+
+func (r *refusalRig) settle(limit int) (passes int) {
+	r.Helper()
+	for passes = 1; passes <= limit; passes++ {
+		_ = r.sync()
+		if r.open() && r.idle() {
+			return passes
+		}
+	}
+	r.Fatalf("recovery not idle after %d passes, files %d", limit, len(r.active()))
+	return 0
+}
+
+func TestPersistenceRefusedFileSetAsideAC1AC2AC4(t *testing.T) {
+	t.Parallel()
+	for name, prepare := range map[string]func(*refusalRig) persistenceEvent{
+		"repeated clear": func(r *refusalRig) persistenceEvent { return r.refusedFile(1) },
+		"second incarnation": func(r *refusalRig) persistenceEvent {
+			first := refusalEvent(1, "Twice", 3, false)
+			r.owner.rows[first.Incarnation] = &refusalRow{current: &first}
+			second := refusalEvent(2, "Twice", 1, false)
+			require.NoError(r, r.api.persistence.journal(second))
+			return second
+		},
+		"invalid event": func(r *refusalRig) persistenceEvent {
+			e := refusalEvent(1, "Invalid", 1, false)
+			e.Incarnation = "not-a-uuid"
+			require.NoError(r, r.api.persistence.journal(e))
+			return e
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newRefusalRig(t)
+			refused := prepare(r)
+			valid := r.validFile(9)
+			before, err := os.ReadFile(r.api.persistence.receiptPath(refused))
+			require.NoError(t, err)
+			require.NoError(t, r.sync())
+			require.True(t, r.open(), "one refused file must not keep admission closed")
+			r.settle(3)
+			require.Empty(t, r.active())
+			after, err := os.ReadFile(r.aside(refused))
+			require.NoError(t, err)
+			require.Equal(t, before, after)
+			require.NotNil(t, r.owner.rows[valid.Incarnation].current)
+			require.Zero(t, r.owner.reservations())
+			line := ""
+			for l := range strings.SplitSeq(r.log.String(), "\n") {
+				if strings.Contains(l, "set aside") {
+					line = l
+				}
+			}
+			require.Contains(t, line, refused.ReceiptID)
+			require.Contains(t, line, "HTTP 4")
+
+			require.NoError(t, r.post(refusalAlert("New")))
+			later := alert.New(refused.Alert, time.Now(), false)
+			later.StartsAt, later.EndsAt = time.Now().UTC(), time.Now().UTC().Add(time.Hour)
+			if name != "second incarnation" {
+				require.NoError(t, r.post(later))
+			}
+			require.Empty(t, r.active())
+
+			// The owner holds nothing that needs the file, so the next start recovers.
+			next := newPersistence(r.api.persistence.dir)
+			next.send, next.current = r.api.sendPersistence, r.api.alerts.Get
+			r.api.persistence = next
+			r.owner.term++
+			require.NoError(t, r.sync())
+			require.True(t, r.open())
+			require.FileExists(t, r.aside(refused))
+		})
+	}
+}
+
+func TestPersistenceRunningRefusalClearsRecordAC2(t *testing.T) {
+	t.Parallel()
+	r := newRefusalRig(t)
+	require.NoError(t, r.sync())
+	p := r.api.persistence
+	p.verified = false
+	a := refusalAlert("CPU")
+	require.NoError(t, r.post(a))
+	a.EndsAt = time.Now().UTC()
+	require.NoError(t, r.post(a))
+	require.Error(t, r.post(a), "the owner refuses a repeated clear")
+	for range 3 {
+		require.NoError(t, r.sync())
+		require.True(t, r.open(), "a running process keeps admission open")
+	}
+	require.Empty(t, r.active())
+	p.verified = false
+	a.StartsAt, a.EndsAt = time.Now().UTC(), time.Now().UTC().Add(time.Hour)
+	require.NoError(t, r.post(a), "the same alert fires again later")
+}
+
+func TestPersistenceDependentFilesAC1(t *testing.T) {
+	t.Parallel()
+	for _, interrupt := range []string{"", "owner error between"} {
+		t.Run(interrupt, func(t *testing.T) {
+			t.Parallel()
+			r := newRefusalRig(t)
+			first := refusalEvent(1, "CPU", 1, false)
+			first.Operation = "cancel"
+			second := refusalEvent(2, "CPU", 2, false)
+			second.Incarnation = first.Incarnation
+			require.NoError(t, r.api.persistence.journal(second))
+			r.owner.rows[first.Incarnation] = &refusalRow{reservation: &first}
+			require.NoError(t, r.api.persistence.journal(first))
+			held := true
+			failures := 0
+			r.owner.before = func(e persistenceEvent) int {
+				if e.ReceiptID != first.ReceiptID || !held {
+					return 0
+				}
+				// The dependency is not replayed yet, however the directory is ordered.
+				if interrupt != "" && failures < 3 {
+					failures++
+					return http.StatusServiceUnavailable
+				}
+				held = false
+				return 0
+			}
+			for range 8 {
+				_ = r.sync()
+			}
+			require.NoDirExists(t, filepath.Join(r.api.persistence.dir, "refused"))
+			require.NotNil(t, r.owner.rows[first.Incarnation].current, "the later state is accepted")
+			require.Equal(t, second.ReceiptID, r.owner.rows[first.Incarnation].current.ReceiptID)
+			require.True(t, r.open() && r.idle())
+		})
+	}
+}
+
+func TestPersistenceChangedEndIsAcceptedAC1(t *testing.T) {
+	t.Parallel()
+	r := newRefusalRig(t)
+	reserved := refusalEvent(1, "CPU", 1, false)
+	r.owner.rows[reserved.Incarnation] = &refusalRow{reservation: &reserved}
+	stored := reserved
+	stored.Alert.EndsAt = stored.Alert.EndsAt.Add(time.Minute)
+	require.NoError(t, r.api.persistence.journal(stored))
+	require.NoError(t, r.sync())
+	require.NotNil(t, r.owner.rows[reserved.Incarnation].current)
+	require.Empty(t, r.active())
+	require.NoFileExists(t, r.aside(stored))
+}
+
+func TestPersistencePagesKeepWorkAC1(t *testing.T) {
+	t.Parallel()
+	for _, names := range []int{100, 101} {
+		t.Run(fmt.Sprint(names), func(t *testing.T) {
+			t.Parallel()
+			r := newRefusalRig(t)
+			var refused persistenceEvent
+			// Refuse whichever file the first page reads first.
+			r.owner.before = func(e persistenceEvent) int {
+				if refused.ReceiptID == "" {
+					refused = e
+				}
+				if e.ReceiptID == refused.ReceiptID {
+					return http.StatusConflict
+				}
+				return 0
+			}
+			for i := range names {
+				r.validFile(i)
+			}
+			require.ErrorIs(t, r.sync(), errReplayPending)
+			require.False(t, r.open())
+			require.NoError(t, r.sync())
+			require.True(t, r.open())
+			require.Len(t, r.active(), 1)
+			r.settle(3)
+			require.Empty(t, r.active())
+			require.FileExists(t, r.aside(refused))
+		})
+	}
+}
+
+func TestPersistenceArrivalsDuringRecoveryAC2(t *testing.T) {
+	t.Parallel()
+	r := newRefusalRig(t)
+	for i := range 150 {
+		r.refusedFile(i)
+	}
+	// A new enrolled alert arrives in every pass, while its admission is closed or open.
+	posted, inPass := 0, false
+	r.owner.before = func(e persistenceEvent) int {
+		if !inPass && strings.HasPrefix(e.ReceiptID, "20000000") {
+			inPass = true
+			posted++
+			r.api.persistence.verified = false
+			err := r.post(refusalAlert(fmt.Sprintf("Arrival%d", posted)))
+			require.Equal(t, r.open(), err == nil, "open admission accepts, closed admission refuses: %v", err)
+		}
+		return 0
+	}
+	require.ErrorIs(t, r.sync(), errReplayPending)
+	require.False(t, r.open())
+	for pass := 2; pass <= 6; pass++ {
+		inPass = false
+		_ = r.sync()
+		require.True(t, r.open(), "pass %d", pass)
+	}
+	r.settle(3)
+	require.Empty(t, r.active())
+	require.Equal(t, 4, min(posted, 4))
+	aside, err := os.ReadDir(filepath.Join(r.api.persistence.dir, "refused"))
+	require.NoError(t, err)
+	require.Len(t, aside, 150)
+}
+
+func TestPersistenceBusyFileKeepsAdmissionAC2(t *testing.T) {
+	t.Parallel()
+	r := newRefusalRig(t)
+	refused := r.refusedFile(1)
+	p := r.api.persistence
+	require.NoError(t, r.sync())
+	require.True(t, r.open())
+	p.mu.Lock()
+	p.inflight[refused.Fingerprint] = true
+	p.mu.Unlock()
+	for i := range 3 {
+		require.NoError(t, r.sync())
+		require.True(t, r.open(), "a busy file is not a lost owner")
+		require.NoError(t, r.post(refusalAlert(fmt.Sprintf("Other%d", i))))
+		require.Len(t, r.active(), 1)
+	}
+	p.mu.Lock()
+	delete(p.inflight, refused.Fingerprint)
+	p.mu.Unlock()
+	r.settle(4)
+	require.FileExists(t, r.aside(refused))
+}
+
+func TestPersistenceUnavailableOwnerKeepsFilesAC3(t *testing.T) {
+	t.Parallel()
+	for name, status := range map[string]int{"error": http.StatusServiceUnavailable, "closed": -1, "lost term": http.StatusConflict} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newRefusalRig(t)
+			r.refusedFile(1)
+			r.validFile(2)
+			require.NoError(t, r.sync())
+			require.True(t, r.open())
+			r.validFile(3)
+			r.owner.before = func(persistenceEvent) int { return status }
+			for range 4 {
+				require.Error(t, r.sync())
+				require.False(t, r.open())
+				require.Len(t, r.active(), 2)
+			}
+			require.NoDirExists(t, filepath.Join(r.api.persistence.dir, "refused"))
+			r.owner.before = nil
+			r.settle(4)
+			require.Empty(t, r.active())
+		})
+	}
+}
+
+func TestPersistenceQueuedStateSurvivesRefusalAC4(t *testing.T) {
+	t.Parallel()
+	r := newRefusalRig(t)
+	require.NoError(t, r.sync())
+	p := r.api.persistence
+	a := refusalAlert("CPU")
+	p.verified = false
+	r.owner.before = func(persistenceEvent) int { return http.StatusServiceUnavailable }
+	require.Error(t, r.post(a))
+	first := p.records[identity(a)]
+	a.EndsAt = a.EndsAt.Add(time.Minute)
+	require.Error(t, r.post(a))
+	queued := p.records[identity(a)]
+	require.NotEqual(t, first.ReceiptID, queued.ReceiptID)
+	before, err := os.ReadFile(p.receiptPath(first))
+	require.NoError(t, err)
+	// The owner refuses the original for ever and cannot be reached for the queued state yet.
+	r.owner.before = func(e persistenceEvent) int {
+		switch {
+		case e.ReceiptID == first.ReceiptID:
+			return http.StatusConflict
+		case e.Operation == "wake":
+			return 0
+		}
+		return http.StatusServiceUnavailable
+	}
+	for range 4 {
+		_ = r.sync()
+	}
+	require.FileExists(t, r.aside(first))
+	require.FileExists(t, p.receiptPath(queued))
+	a.EndsAt = a.EndsAt.Add(time.Minute)
+	require.Error(t, r.post(a))
+	latest := p.records[identity(a)]
+	require.NoFileExists(t, p.receiptPath(first), "a refresh must not write the refused file again")
+	after, err := os.ReadFile(r.aside(first))
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+	r.owner.before = nil
+	r.settle(6)
+	require.Equal(t, latest.ReceiptID, r.owner.rows[latest.Incarnation].current.ReceiptID)
+	require.Empty(t, r.active())
+	require.Zero(t, r.owner.reservations())
+}
+
+func TestPersistenceSetAsideFilesAreNotScannedAC2(t *testing.T) {
+	t.Parallel()
+	r := newRefusalRig(t)
+	dir := filepath.Join(r.api.persistence.dir, "refused")
+	require.NoError(t, os.Mkdir(dir, 0o700))
+	for i := range 150 {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.json", i)), []byte("{}"), 0o600))
+	}
+	require.NoError(t, r.sync())
+	require.True(t, r.open() && r.idle())
+}

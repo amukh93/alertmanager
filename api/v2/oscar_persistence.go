@@ -77,9 +77,12 @@ type nativePersistence struct {
 	verify        map[string]bool
 	expiry        chan *alert.Alert
 	scan          *os.File
+	scans         int            // Complete scans, without a busy file.
+	busy          bool           // The current scan skipped a file.
+	refusals      map[string]int // Receipt to the scans before its first refusal.
 	compatible    func() bool
 	claimed       int64
-	debt          atomic.Bool
+	debt          atomic.Bool // Work is left for a scan that has not started yet.
 	unsynced      atomic.Bool
 
 	broken       bool
@@ -105,7 +108,7 @@ func newPersistence(dir string) *nativePersistence {
 	_ = empty.Compile()
 	return &nativePersistence{
 		active: empty, runtime: uuid.NewString(), dir: dir, now: time.Now,
-		replaying: map[string]bool{}, records: map[string]persistenceEvent{}, inflight: map[string]bool{},
+		replaying: map[string]bool{}, refusals: map[string]int{}, records: map[string]persistenceEvent{}, inflight: map[string]bool{},
 		newKeys: map[string]bool{}, preparing: map[string]persistenceEvent{}, verify: map[string]bool{}, expired: map[string]*alert.Alert{}, expiry: make(chan *alert.Alert, 65536), wake: make(chan struct{}, 1),
 	}
 }
@@ -166,6 +169,8 @@ func (api *API) persistenceControls(a *alert.Alert, now time.Time) ([]persistenc
 var (
 	errUnverified = errors.New("persistence authority unavailable")
 	errStale      = errors.New("stale persistence transition")
+	// The owner answered and refused the request. It answers a stale term the same way.
+	errRefused = errors.New("refused by owner")
 )
 
 // Existing firing identities never wait for publication IO. A new or
@@ -359,7 +364,11 @@ func (p *nativePersistence) stagePersistence(data []byte) (string, error) {
 }
 
 func (p *nativePersistence) syncDirectory() error {
-	dir, err := os.Open(p.dir)
+	return syncPath(p.dir)
+}
+
+func syncPath(name string) error {
+	dir, err := os.Open(name)
 	if err != nil {
 		return err
 	}

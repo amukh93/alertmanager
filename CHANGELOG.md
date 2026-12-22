@@ -1,3 +1,12 @@
+## Unreleased — A refused handoff file no longer blocks new alerts (OSC-1653)
+
+- Fixed: after a restart, one leftover `persistence-<receipt>.json` file that the owner refuses stopped the replay, and
+  every new alert was answered with 500 until somebody removed the file. The file is now moved to `refused/` in the storage
+  directory after its second refusal, with an error in the log, and the other files are replayed.
+- Fixed: alerts that arrived during the replay could keep admission closed for as long as they kept arriving.
+- Unchanged: while the owner cannot be reached or another process holds the term, all files stay and are tried again.
+- No configuration change. Rollback: the previous image starts with these files and ignores `refused/`.
+
 ## Unreleased — An escalated alert closes when its source clears it (OSC-1403)
 
 - Fixed: an escalation reaches the receiver itself and moves the alert to the notification group of its new

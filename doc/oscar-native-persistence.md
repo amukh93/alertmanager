@@ -65,6 +65,19 @@ reservation requires reconciliation. Check process logs independently of
 held receivers. The native limits are 65,536 tracked episodes and 128 KiB per
 handoff. Keep storage private and provision room for an outage.
 
+The owner can refuse a handoff, for example a repeated clear of an alert that
+it has already closed. Replay continues with the other files and tries the
+refused file again in the next complete scan. A second refusal moves the file
+to `refused/<receipt UUID>.json` in the storage directory. The log line
+`Native persistence handoff file set aside` names the receipt, the operation
+and the reason. These files are not replayed or removed automatically. Keep
+them until the alert they describe has been checked. An unreachable owner or a
+lost ownership term never moves a file.
+
+New alerts are accepted after the first complete scan, also when files are left
+for a later scan. Only an error from the owner or the disk, or a lost term,
+closes admission again.
+
 Keep the whole storage directory, including snapshot retirement logs and
 `renewal-<fingerprint>-<receipt UUID>` files. A renewal extends the end of an
 existing direct alert that acquired a History receipt while startup policy

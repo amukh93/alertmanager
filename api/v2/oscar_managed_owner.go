@@ -92,6 +92,9 @@ func (c *managedClient) call(ctx context.Context, action string, body any, resul
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusUnprocessableEntity {
+		return fmt.Errorf("managed %s %w (HTTP %d)", action, errRefused, resp.StatusCode)
+	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, (160<<10)+1))
 	if err != nil || len(raw) > 160<<10 || resp.StatusCode != 200 {
 		return fmt.Errorf("managed %s unavailable (HTTP %d)", action, resp.StatusCode)
