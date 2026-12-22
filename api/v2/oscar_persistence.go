@@ -227,8 +227,9 @@ func (p *nativePersistence) prepareLocked(a *alert.Alert, expected string, now t
 	if p.held(key, old) {
 		return persistenceEvent{}, errUnverified
 	}
-	// The firing of this clear can still be at the owner or in a file. Accepted now, the clear would be lost.
-	if !exists && resolved && !managed && !p.recovered {
+	// The firing of this clear can still be at the owner or in a file, also when a miss of another
+	// occurrence is known. Accepted now, the clear would be lost.
+	if old.ReceiptID == "" && !old.StartsAt.Equal(a.StartsAt) && resolved && !managed && !p.recovered {
 		return persistenceEvent{}, errUnverified
 	}
 	if expected != "" && expected != old.ReceiptID {

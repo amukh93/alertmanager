@@ -595,8 +595,18 @@ func TestPersistenceClearWaitsForRecoveryAC4(t *testing.T) {
 	clear.EndsAt = time.Now().Add(-time.Second)
 	unknown.EndsAt = clear.EndsAt
 
+	// The overlay still lists an earlier occurrence that matched no rule.
+	data, err := json.Marshal(persistenceOverlay{Set: *r.api.persistence.active, Misses: map[string]persistenceMiss{
+		e.Fingerprint: {Fingerprint: e.Fingerprint, StartsAt: e.StartsAt.Add(-2 * time.Hour), EndsAt: e.StartsAt.Add(-time.Hour), Generation: 1},
+	}})
+	require.NoError(t, err)
 	r.start()
 	require.Error(t, r.put(&clear))
+	require.NoError(t, os.WriteFile(filepath.Join(r.api.persistence.dir, "oscar-persistence.json"), data, 0o600))
+	r.start()
+	require.NoError(t, r.api.persistence.load())
+	require.Contains(t, r.api.persistence.records, e.Fingerprint)
+	require.Error(t, r.put(&clear), "the known miss is another occurrence")
 	require.NoError(t, r.sync())
 	require.NoError(t, r.put(&clear))
 	require.True(t, r.owner.rows[e.Incarnation].current.Resolved)
