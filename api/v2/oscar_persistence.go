@@ -173,6 +173,8 @@ var (
 	errStale      = errors.New("stale persistence transition")
 	// The owner answered and refused the request. It answers a stale term the same way.
 	errRefused = errors.New("refused by owner")
+	// The owner answered with another failure. An accepted wake tells if it concerns only this request.
+	errUnsettled = errors.New("not settled by owner")
 )
 
 // Existing firing identities never wait for publication IO. A new or

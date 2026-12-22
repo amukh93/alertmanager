@@ -543,6 +543,40 @@ func TestPersistenceUnavailableOwnerKeepsFilesAC3(t *testing.T) {
 	}
 }
 
+// The owner answers 503 for one event while its History cannot take it, and settles the others.
+func TestPersistenceUnsettledFileKeepsAdmissionAC2AC3(t *testing.T) {
+	t.Parallel()
+	for operation, status := range map[string]int{"reserve": http.StatusServiceUnavailable, "commit": http.StatusInternalServerError} {
+		t.Run(operation, func(t *testing.T) {
+			t.Parallel()
+			r := newRefusalRig(t)
+			stuck, valid, refused := r.validFile(1), r.validFile(2), r.refusedFile(3)
+			r.owner.before = func(e persistenceEvent) int {
+				if e.ReceiptID == stuck.ReceiptID && e.Operation == operation {
+					return status
+				}
+				return 0
+			}
+			for range 6 {
+				require.NoError(t, r.sync())
+				require.True(t, r.open())
+			}
+			require.Equal(t, []string{r.api.persistence.receiptPath(stuck)}, r.active())
+			require.NoFileExists(t, r.aside(stuck))
+			require.FileExists(t, r.aside(refused))
+			require.NotNil(t, r.owner.rows[valid.Incarnation].current)
+			require.Contains(t, r.log.String(), stuck.ReceiptID)
+			require.True(t, r.api.persistence.held(stuck.Fingerprint, stuck), "a restored state of this alert stays held")
+			require.NoError(t, r.post(refusalAlert("New")))
+			r.owner.before = nil
+			r.settle(4)
+			require.Empty(t, r.active())
+			require.NotNil(t, r.owner.rows[stuck.Incarnation].current)
+			require.False(t, r.api.persistence.held(stuck.Fingerprint, stuck))
+		})
+	}
+}
+
 func TestPersistenceQueuedStateSurvivesRefusalAC4(t *testing.T) {
 	t.Parallel()
 	r := newRefusalRig(t)
@@ -840,7 +874,10 @@ func TestPersistenceAcceptedFileMeetsNewerAlertAC2(t *testing.T) {
 		{"firing with an older lease", false, -60, 10, -60, 60, -60, 60},
 		{"clear of an earlier occurrence", true, -60, -30, -20, 60, -20, 60},
 		{"firing of an earlier occurrence", false, -60, 10, -20, 60, -20, 60},
-		{"firing that overlaps an earlier occurrence", false, -20, 60, -60, -10, -60, -10},
+		{"firing of an earlier occurrence that has ended", false, -60, -30, -20, 60, -20, 60},
+		{"firing that overlaps an earlier occurrence", false, -20, 60, -60, -10, -20, 60},
+		{"firing while an earlier occurrence fires", false, -20, 30, -60, 60, -20, 30},
+		{"clear while an earlier occurrence fires", true, -20, -5, -60, 60, -20, -5},
 		{"firing after an earlier occurrence", false, -20, 60, -60, -30, -20, 60},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -850,6 +887,7 @@ func TestPersistenceAcceptedFileMeetsNewerAlertAC2(t *testing.T) {
 			e := refusalEvent(1, "CPU", 1, false)
 			e.StartsAt = at(c.start)
 			e.Alert.StartsAt, e.Alert.EndsAt = e.StartsAt, at(c.end)
+			e.Persistence.Unknown = false
 			if c.resolved {
 				firing := e
 				firing.Alert.EndsAt = at(60)
@@ -876,7 +914,39 @@ func TestPersistenceAcceptedFileMeetsNewerAlertAC2(t *testing.T) {
 			require.Equal(t, at(c.expectedStart), current.StartsAt)
 			require.Equal(t, at(c.expectEnd), current.EndsAt)
 			require.Equal(t, e.ReceiptID, r.owner.rows[e.Incarnation].current.ReceiptID)
+			if !c.resolved && c.expectedStart == c.start {
+				require.True(t, current.PersistenceReady())
+				result, err := r.api.checkPersistence(t.Context(), persistenceCheck{
+					Source: e.Source, Incarnation: e.Incarnation, Fingerprint: e.Fingerprint, StartsAt: e.StartsAt,
+					Term: r.owner.term, Generation: e.Generation, Revision: e.Persistence.Revision, Digest: e.Persistence.Digest,
+				})
+				require.NoError(t, err)
+				require.False(t, result.Resolved)
+			}
 		})
+	}
+}
+
+// Both occurrences are open at the owner. The order of its page does not decide which one counts.
+func TestPersistenceOwnerPageKeepsLaterOccurrenceAC2(t *testing.T) {
+	t.Parallel()
+	for _, laterFirst := range []bool{true, false} {
+		r := newRefusalRig(t)
+		r.start()
+		earlier, later := refusalEvent(1, "CPU", 1, false), refusalEvent(2, "CPU", 1, false)
+		later.StartsAt = later.StartsAt.Add(20 * time.Minute)
+		later.Alert.StartsAt = later.StartsAt
+		page := []persistenceEvent{earlier, later}
+		if laterFirst {
+			page = []persistenceEvent{later, earlier}
+		}
+		for _, e := range page {
+			require.NoError(t, r.api.restorePersistence(t.Context(), e))
+		}
+		current, err := r.api.alerts.Get(later.Alert.Fingerprint())
+		require.NoError(t, err)
+		require.Equal(t, later.StartsAt, current.StartsAt)
+		require.Equal(t, later.Incarnation, r.api.persistence.records[later.Fingerprint].Incarnation)
 	}
 }
 

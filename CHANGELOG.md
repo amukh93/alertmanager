@@ -3,6 +3,9 @@
 - Fixed: after a restart, one leftover `persistence-<receipt>.json` file that the owner refuses stopped the replay, and
   every new alert was answered with 500 until somebody removed the file. The file is now moved to `refused/` in the storage
   directory after its second refusal, with an error in the log, and the other files are replayed.
+- Fixed: a leftover file that the owner answers with an error of its own, such as 503, stopped the replay although the
+  owner was available. If the owner accepts another request right after it, the file stays and is tried again, only its
+  alert waits, and the other files are replayed.
 - Fixed: alerts that arrived during the replay could keep admission closed for as long as they kept arriving.
 - Fixed: a leftover file that the owner accepts also stopped the replay when the alert had changed in the meantime, for
   example when its end time had passed or it had fired again.

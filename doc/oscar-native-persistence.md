@@ -74,6 +74,11 @@ and the reason. These files are not replayed or removed automatically. Keep
 them until the alert they describe has been checked. An unreachable owner or a
 lost ownership term never moves a file.
 
+The owner can also fail on a single handoff, for example with 503 while its
+History cannot take the state. If it accepts another request right after that,
+the file stays in place and every scan tries it again. The log line `Native persistence
+handoff file kept for a later scan` names the receipt. Only this alert waits.
+
 New alerts are accepted after the first complete scan, also when files are left
 for a later scan. Only an error from the owner or the disk, or a lost term,
 closes admission again.

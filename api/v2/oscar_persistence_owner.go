@@ -20,7 +20,10 @@ import (
 	"github.com/prometheus/alertmanager/provider"
 )
 
-type persistenceRestore struct{}
+type (
+	persistenceRestore struct{}
+	persistenceReplace struct{}
+)
 
 var errReplayPending = errors.New("persistence replay in progress")
 
@@ -90,7 +93,7 @@ func (api *API) sendPersistence(ctx context.Context, e persistenceEvent) error {
 	if err := api.managedOwner.client.call(ctx, "persistence", e, &ack); err != nil || !ack.Accepted {
 		api.logger.Error("Native persistence handoff unavailable", "operation", e.Operation, "admitted_at", e.Persistence.AdmittedAt)
 		api.persistence.debt.Store(true)
-		if errors.Is(err, errRefused) {
+		if errors.Is(err, errRefused) || errors.Is(err, errUnsettled) {
 			return fmt.Errorf("%w: %w", errUnverified, err)
 		}
 		return errUnverified
@@ -370,13 +373,15 @@ func (api *API) restorePersistence(ctx context.Context, e persistenceEvent) erro
 	}
 	if e.Source == "direct" && p.current != nil {
 		if current, err := p.current(e.Alert.Fingerprint()); err == nil {
-			same := current.StartsAt.Equal(e.StartsAt)
-			// The provider cannot hold two occurrences that overlap, and keeps its own. The owner has this one.
-			if !same && e.StartsAt.Before(current.EndsAt) {
+			// The provider holds one occurrence of an alert. The later one counts.
+			if e.StartsAt.Before(current.StartsAt) {
 				return nil
 			}
+			if e.StartsAt.After(current.StartsAt) {
+				ctx = context.WithValue(ctx, persistenceReplace{}, true)
+			}
 			// The provider keeps the later end when it merges two states of one occurrence.
-			if same && current.EndsAt.After(e.Alert.EndsAt) && (!e.Resolved || current.ResolvedAt(p.now())) {
+			if e.StartsAt.Equal(current.StartsAt) && current.EndsAt.After(e.Alert.EndsAt) && (!e.Resolved || current.ResolvedAt(p.now())) {
 				e.Alert.EndsAt = current.EndsAt
 			}
 		}
@@ -468,6 +473,7 @@ func (api *API) replayJournal(ctx context.Context, term int64, name string) erro
 		return nil
 	}
 	e.Term = term
+	var refusal error
 	switch e.Operation {
 	case "reserve", "cancel":
 		e.Operation = "cancel"
@@ -475,13 +481,21 @@ func (api *API) replayJournal(ctx context.Context, term int64, name string) erro
 		reserve := e
 		reserve.Operation = "reserve"
 		// The owner refuses to repeat a reservation whose end the provider has changed, but accepts its commit.
-		if err := p.send(ctx, reserve); err != nil && !errors.Is(err, errRefused) {
-			return err
+		if refusal = p.send(ctx, reserve); errors.Is(refusal, errRefused) {
+			refusal = nil
 		}
 	default:
 		return errUnverified
 	}
-	refusal := p.send(ctx, e)
+	if refusal == nil {
+		refusal = p.send(ctx, e)
+	}
+	if errors.Is(refusal, errUnsettled) {
+		if err := p.send(ctx, persistenceEvent{Operation: "wake", Term: term}); err != nil {
+			return err
+		}
+		return api.keep(key, e.ReceiptID, refusal)
+	}
 	if refusal != nil {
 		if !errors.Is(refusal, errRefused) {
 			return refusal
@@ -492,7 +506,7 @@ func (api *API) replayJournal(ctx context.Context, term int64, name string) erro
 		}
 	} else if e.Operation == "commit" {
 		if err := api.restorePersistence(ctx, e); err != nil {
-			return err
+			return api.keep(key, e.ReceiptID, err)
 		}
 	}
 	delete(p.refusals, e.ReceiptID)
@@ -528,6 +542,13 @@ func (p *nativePersistence) wait(key string) {
 	p.mu.Unlock()
 }
 
+// The owner is available, so a failure of one file leaves only its alert waiting.
+func (api *API) keep(key, receipt string, reason error) error {
+	api.logger.Error("Native persistence handoff file kept for a later scan", "receipt_id", receipt, "reason", reason)
+	api.persistence.skipBusy(key)
+	return nil
+}
+
 func (p *nativePersistence) skipBusy(key string) {
 	p.busy[key] = p.scans
 	p.mu.Lock()
@@ -547,7 +568,7 @@ func (p *nativePersistence) refusedForGood(ctx context.Context, key string, e pe
 		// Release the reservation now, another file can wait for it.
 		e.Operation = "cancel"
 		err := p.send(ctx, e)
-		if err != nil && !errors.Is(err, errRefused) {
+		if err != nil && !errors.Is(err, errRefused) && !errors.Is(err, errUnsettled) {
 			return false, err
 		}
 		proven = err == nil
@@ -610,7 +631,7 @@ func (p *nativePersistence) admit(ctx context.Context, a *alert.Alert) (provider
 				return p.begin(ctx, a)
 			}
 		}
-		return provider.PersistenceReceipt{Ready: func() bool {
+		return provider.PersistenceReceipt{Replace: ctx.Value(persistenceReplace{}) != nil, Ready: func() bool {
 			p.mu.RLock()
 			defer p.mu.RUnlock()
 			e, ok := p.records[key]

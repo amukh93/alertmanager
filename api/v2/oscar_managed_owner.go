@@ -96,6 +96,9 @@ func (c *managedClient) call(ctx context.Context, action string, body any, resul
 	if err == nil && (resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusUnprocessableEntity) {
 		return fmt.Errorf("managed %s %w (HTTP %d)", action, errRefused, resp.StatusCode)
 	}
+	if err == nil && resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("managed %s %w (HTTP %d)", action, errUnsettled, resp.StatusCode)
+	}
 	if err != nil || len(raw) > 160<<10 || resp.StatusCode != 200 {
 		return fmt.Errorf("managed %s unavailable (HTTP %d)", action, resp.StatusCode)
 	}
