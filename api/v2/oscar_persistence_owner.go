@@ -195,6 +195,11 @@ func (api *API) syncPersistence(ctx context.Context, version int, ownerTerm int6
 		claimed := p.claimed
 		p.mu.Unlock()
 		if version != 1 && claimed == 0 {
+			if version == 0 {
+				p.mu.Lock()
+				p.recovered = true
+				p.mu.Unlock()
+			}
 			return nil
 		}
 		return errUnverified
@@ -326,6 +331,7 @@ func (api *API) recoverPersistence(ctx context.Context, term int64) error {
 		return errReplayPending
 	}
 	p.mu.Lock()
+	p.recovered = true
 	var expired []*alert.Alert
 	for key, scan := range p.waiting {
 		if scan == p.scans {

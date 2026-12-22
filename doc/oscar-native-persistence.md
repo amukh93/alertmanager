@@ -79,6 +79,9 @@ History cannot take the state. If it accepts another request right after that,
 the file stays in place and every scan tries it again. The log line `Native persistence
 handoff file kept for a later scan` names the receipt. Only this alert waits.
 
+Until the first complete scan, a clear of an alert that native does not know
+yet gets 500, because its firing can still be in a file. The sender repeats it.
+
 New alerts are accepted after the first complete scan, also when files are left
 for a later scan. Only an error from the owner or the disk, or a lost term,
 closes admission again.

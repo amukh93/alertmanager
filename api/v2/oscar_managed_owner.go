@@ -738,6 +738,9 @@ func (o *managedOwner) maintain() {
 			Rows, Capacity int
 		}
 		err := o.client.call(ctx, "capability", map[string]any{}, &capability)
+		if err != nil {
+			capability.Version = -1 // Unknown. An owner without persistence sends none.
+		}
 		compatible := err == nil && capability.Contract == managedContract && capability.Capacity == maxManagedRows && capability.Rows <= maxManagedRows
 		healthy := compatible
 		if api := o.persistence.Load(); api != nil {

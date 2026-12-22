@@ -9,6 +9,8 @@
 - Fixed: alerts that arrived during the replay could keep admission closed for as long as they kept arriving.
 - Fixed: a leftover file that the owner accepts also stopped the replay when the alert had changed in the meantime, for
   example when its end time had passed or it had fired again.
+- Fixed: a clear that arrived before the leftover files were read got 200 and was lost when native did not know its alert
+  yet. It now gets 500 like a firing alert, and the sender repeats it.
 - Changed: the log line for a stopped replay names the file.
 - Unchanged: while the owner cannot be reached or another process holds the term, all files stay and are tried again.
 - No configuration change. Rollback: settle outstanding receipts first, as before any downgrade. The previous image

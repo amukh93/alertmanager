@@ -550,7 +550,9 @@ func TestPersistenceUnsettledFileKeepsAdmissionAC2AC3(t *testing.T) {
 		t.Run(operation, func(t *testing.T) {
 			t.Parallel()
 			r := newRefusalRig(t)
+			r.start()
 			stuck, valid, refused := r.validFile(1), r.validFile(2), r.refusedFile(3)
+			r.api.persistence.debt.Store(true)
 			r.owner.before = func(e persistenceEvent) int {
 				if e.ReceiptID == stuck.ReceiptID && e.Operation == operation {
 					return status
@@ -566,15 +568,45 @@ func TestPersistenceUnsettledFileKeepsAdmissionAC2AC3(t *testing.T) {
 			require.FileExists(t, r.aside(refused))
 			require.NotNil(t, r.owner.rows[valid.Incarnation].current)
 			require.Contains(t, r.log.String(), stuck.ReceiptID)
-			require.True(t, r.api.persistence.held(stuck.Fingerprint, stuck), "a restored state of this alert stays held")
-			require.NoError(t, r.post(refusalAlert("New")))
+			require.NoError(t, r.put(refusalAlert("New")))
+			clear := alert.New(stuck.Alert, time.Now(), false)
+			clear.EndsAt = time.Now().Add(-time.Second)
+			require.Error(t, r.put(clear), "replay would undo a clear that is accepted before its firing")
 			r.owner.before = nil
 			r.settle(4)
 			require.Empty(t, r.active())
-			require.NotNil(t, r.owner.rows[stuck.Incarnation].current)
-			require.False(t, r.api.persistence.held(stuck.Fingerprint, stuck))
+			require.False(t, r.owner.rows[stuck.Incarnation].current.Resolved)
+			require.NoError(t, r.put(clear))
+			require.True(t, r.owner.rows[stuck.Incarnation].current.Resolved)
 		})
 	}
+}
+
+// Before the first scan ends, native cannot tell a clear of an earlier firing from an unknown one.
+func TestPersistenceClearWaitsForRecoveryAC4(t *testing.T) {
+	t.Parallel()
+	r := newRefusalRig(t)
+	r.start()
+	require.NoError(t, r.sync())
+	firing := refusalAlert("CPU")
+	require.NoError(t, r.put(firing))
+	e := r.api.persistence.records[identity(firing)]
+	clear, unknown := *firing, *refusalAlert("Unknown")
+	clear.EndsAt = time.Now().Add(-time.Second)
+	unknown.EndsAt = clear.EndsAt
+
+	r.start()
+	require.Error(t, r.put(&clear))
+	require.NoError(t, r.sync())
+	require.NoError(t, r.put(&clear))
+	require.True(t, r.owner.rows[e.Incarnation].current.Resolved)
+	require.NoError(t, r.put(&unknown))
+
+	r.start()
+	require.NoError(t, r.api.syncPersistence(t.Context(), -1, 0))
+	require.Error(t, r.put(&unknown), "the owner did not answer")
+	require.NoError(t, r.api.syncPersistence(t.Context(), 0, 0))
+	require.NoError(t, r.put(&unknown), "the owner has no persistence")
 }
 
 func TestPersistenceQueuedStateSurvivesRefusalAC4(t *testing.T) {

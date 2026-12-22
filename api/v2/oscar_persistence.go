@@ -73,6 +73,7 @@ type nativePersistence struct {
 	nextSweep     time.Time
 	expired       map[string]*alert.Alert
 	ownerRestored bool
+	recovered     bool // Memory knows all states of earlier processes, or the owner has no persistence.
 	replaying     map[string]bool
 	verify        map[string]bool
 	expiry        chan *alert.Alert
@@ -224,6 +225,10 @@ func (p *nativePersistence) prepareLocked(a *alert.Alert, expected string, now t
 	managed := a.ManagedMember.Episode != ""
 	resolved := a.ResolvedAt(now) || a.ManagedOperationKind == "clear"
 	if p.held(key, old) {
+		return persistenceEvent{}, errUnverified
+	}
+	// The firing of this clear can still be at the owner or in a file. Accepted now, the clear would be lost.
+	if !exists && resolved && !managed && !p.recovered {
 		return persistenceEvent{}, errUnverified
 	}
 	if expected != "" && expected != old.ReceiptID {
@@ -519,10 +524,11 @@ func (p *nativePersistence) beginTransition(ctx context.Context, a *alert.Alert,
 	return receipt, nil
 }
 
-// held reports whether a file with a later state of a committed record is still waiting. Caller holds p.mu.
+// held reports whether a file with a state that memory does not know is still waiting. An unconfirmed
+// record knows its file. Caller holds p.mu.
 func (p *nativePersistence) held(key string, e persistenceEvent) bool {
 	_, waiting := p.waiting[key]
-	return waiting && e.Operation == "commit" && e.ReceiptID != ""
+	return waiting && (e.Operation == "commit" || e.ReceiptID == "")
 }
 
 func (p *nativePersistence) guard(key, incarnation string, resolved bool) func() bool {
