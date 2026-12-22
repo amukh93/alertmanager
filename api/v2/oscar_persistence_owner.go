@@ -310,7 +310,7 @@ func (api *API) recoverPersistence(ctx context.Context, term int64) error {
 			continue
 		}
 		if err := api.replayJournal(ctx, term, filepath.Join(p.dir, file)); err != nil {
-			return err
+			return fmt.Errorf("replay %s: %w", file, err)
 		}
 	}
 	if p.unproven {
@@ -368,6 +368,19 @@ func (api *API) restorePersistence(ctx context.Context, e persistenceEvent) erro
 	if e.Source == "managed" {
 		key = e.EpisodeKey
 	}
+	if e.Source == "direct" && p.current != nil {
+		if current, err := p.current(e.Alert.Fingerprint()); err == nil {
+			same := current.StartsAt.Equal(e.StartsAt)
+			// The provider cannot hold two occurrences that overlap, and keeps its own. The owner has this one.
+			if !same && e.StartsAt.Before(current.EndsAt) {
+				return nil
+			}
+			// The provider keeps the later end when it merges two states of one occurrence.
+			if same && current.EndsAt.After(e.Alert.EndsAt) && (!e.Resolved || current.ResolvedAt(p.now())) {
+				e.Alert.EndsAt = current.EndsAt
+			}
+		}
+	}
 	p.mu.Lock()
 	old := p.records[key]
 	if old.Incarnation == e.Incarnation && old.Generation > e.Generation && old.Operation == "unconfirmed" {
@@ -390,9 +403,6 @@ func (api *API) restorePersistence(ctx context.Context, e persistenceEvent) erro
 	p.mu.Unlock()
 	if e.Source == "direct" && p.current != nil {
 		if current, err := p.current(e.Alert.Fingerprint()); err == nil {
-			if !current.StartsAt.Equal(e.StartsAt) {
-				return errUnverified
-			}
 			if projectionMatches(current, e) && old.Incarnation == e.Incarnation && old.Generation == e.Generation {
 				return nil
 			}
@@ -520,6 +530,12 @@ func (p *nativePersistence) wait(key string) {
 
 func (p *nativePersistence) skipBusy(key string) {
 	p.busy[key] = p.scans
+	p.mu.Lock()
+	// While admission is open, memory knows the states of all files that no scan has read.
+	if _, waiting := p.waiting[key]; waiting || p.term == 0 {
+		p.waiting[key] = p.scans
+	}
+	p.mu.Unlock()
 	p.debt.Store(true)
 }
 

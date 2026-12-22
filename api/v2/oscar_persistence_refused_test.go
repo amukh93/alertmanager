@@ -822,3 +822,107 @@ func TestPersistenceRestartHoldsRefusedStateAC4(t *testing.T) {
 		})
 	}
 }
+
+// The provider already holds another state of the alert when the owner accepts a file of it.
+func TestPersistenceAcceptedFileMeetsNewerAlertAC2(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC().Truncate(time.Second)
+	at := func(minutes int) time.Time { return now.Add(time.Duration(minutes) * time.Minute) }
+	for _, c := range []struct {
+		name                     string
+		resolved                 bool
+		start, end               int // The file.
+		storedStart, storedEnd   int // The provider.
+		expectedStart, expectEnd int
+	}{
+		{"clear after the lease has run out", true, -60, -30, -60, -10, -60, -10},
+		{"clear while the alert is held firing", true, -60, -30, -60, 60, -60, -30},
+		{"firing with an older lease", false, -60, 10, -60, 60, -60, 60},
+		{"clear of an earlier occurrence", true, -60, -30, -20, 60, -20, 60},
+		{"firing of an earlier occurrence", false, -60, 10, -20, 60, -20, 60},
+		{"firing that overlaps an earlier occurrence", false, -20, 60, -60, -10, -60, -10},
+		{"firing after an earlier occurrence", false, -20, 60, -60, -30, -20, 60},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			r := newRefusalRig(t)
+			r.start()
+			e := refusalEvent(1, "CPU", 1, false)
+			e.StartsAt = at(c.start)
+			e.Alert.StartsAt, e.Alert.EndsAt = e.StartsAt, at(c.end)
+			if c.resolved {
+				firing := e
+				firing.Alert.EndsAt = at(60)
+				r.owner.rows[e.Incarnation] = &refusalRow{current: &firing}
+				e.Generation, e.Resolved, e.ReceiptID = 2, true, "20000000-0000-4000-8000-000000000001"
+			}
+			stored := refusalAlert("CPU")
+			stored.StartsAt, stored.EndsAt = at(c.storedStart), at(c.storedEnd)
+			require.NoError(t, r.api.alerts.Put(context.WithValue(t.Context(), persistenceRestore{}, e), stored))
+			require.NoError(t, r.api.persistence.journal(e))
+			refused := r.refusedFile(2)
+			// The owner page is known already, only the files are left.
+			r.api.persistence.ownerRestored, r.api.persistence.claimed = true, r.owner.term
+			r.api.persistence.debt.Store(true)
+
+			require.NoError(t, r.sync())
+			require.True(t, r.open(), "one accepted file must not keep admission closed")
+			require.NoError(t, r.put(refusalAlert("Unrelated")))
+			r.settle(3)
+			require.Empty(t, r.active())
+			require.FileExists(t, r.aside(refused))
+			current, err := r.api.alerts.Get(stored.Fingerprint())
+			require.NoError(t, err)
+			require.Equal(t, at(c.expectedStart), current.StartsAt)
+			require.Equal(t, at(c.expectEnd), current.EndsAt)
+			require.Equal(t, e.ReceiptID, r.owner.rows[e.Incarnation].current.ReceiptID)
+		})
+	}
+}
+
+// A post of the same alert is in flight when the first scan reaches its waiting clear, and fails.
+func TestPersistenceBusyFileHoldsRestoredAlertAC4(t *testing.T) {
+	t.Parallel()
+	r := newRefusalRig(t)
+	r.start()
+	require.NoError(t, r.sync())
+	firing := refusalAlert("CPU")
+	require.NoError(t, r.put(firing))
+	clear := r.api.persistence.records[identity(firing)]
+	row := r.owner.rows[clear.Incarnation]
+	clear.Generation++
+	clear.ReceiptID = "20000000-0000-4000-8000-000000000001"
+	clear.Resolved, clear.Alert.EndsAt = true, time.Now().UTC()
+	require.NoError(t, r.api.persistence.journal(clear))
+	r.start()
+	p := r.api.persistence
+	busy := func(on bool) {
+		p.mu.Lock()
+		p.inflight[identity(firing)] = on
+		p.mu.Unlock()
+	}
+	// The post begins after the owner page has restored the firing.
+	restored := p.current
+	p.current = func(fp model.Fingerprint) (*alert.Alert, error) {
+		a, err := restored(fp)
+		if err == nil && !p.ownerRestored {
+			busy(true)
+		}
+		return a, err
+	}
+	for range 2 {
+		require.NoError(t, r.sync())
+		require.True(t, r.open())
+		busy(false)
+		stored, err := r.api.alerts.Get(firing.Fingerprint())
+		require.NoError(t, err)
+		require.False(t, stored.PersistenceReady())
+		require.Error(t, r.put(firing))
+		busy(true)
+	}
+	busy(false)
+	require.NoError(t, r.put(refusalAlert("Unrelated")))
+	r.settle(4)
+	require.True(t, row.current.Resolved)
+	require.Empty(t, r.active())
+}

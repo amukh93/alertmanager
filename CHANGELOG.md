@@ -4,6 +4,9 @@
   every new alert was answered with 500 until somebody removed the file. The file is now moved to `refused/` in the storage
   directory after its second refusal, with an error in the log, and the other files are replayed.
 - Fixed: alerts that arrived during the replay could keep admission closed for as long as they kept arriving.
+- Fixed: a leftover file that the owner accepts also stopped the replay when the alert had changed in the meantime, for
+  example when its end time had passed or it had fired again.
+- Changed: the log line for a stopped replay names the file.
 - Unchanged: while the owner cannot be reached or another process holds the term, all files stay and are tried again.
 - No configuration change. Rollback: settle outstanding receipts first, as before any downgrade. The previous image
   ignores `refused/`, and a new refused file blocks it again.
