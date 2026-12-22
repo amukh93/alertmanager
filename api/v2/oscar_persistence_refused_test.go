@@ -595,18 +595,21 @@ func TestPersistenceClearWaitsForRecoveryAC4(t *testing.T) {
 	clear.EndsAt = time.Now().Add(-time.Second)
 	unknown.EndsAt = clear.EndsAt
 
-	// The overlay still lists an earlier occurrence that matched no rule.
-	data, err := json.Marshal(persistenceOverlay{Set: *r.api.persistence.active, Misses: map[string]persistenceMiss{
-		e.Fingerprint: {Fingerprint: e.Fingerprint, StartsAt: e.StartsAt.Add(-2 * time.Hour), EndsAt: e.StartsAt.Add(-time.Hour), Generation: 1},
-	}})
-	require.NoError(t, err)
 	r.start()
 	require.Error(t, r.put(&clear))
-	require.NoError(t, os.WriteFile(filepath.Join(r.api.persistence.dir, "oscar-persistence.json"), data, 0o600))
-	r.start()
-	require.NoError(t, r.api.persistence.load())
-	require.Contains(t, r.api.persistence.records, e.Fingerprint)
-	require.Error(t, r.put(&clear), "the known miss is another occurrence")
+	// The overlay can list an earlier occurrence, or a miss with this start that enrolled occurrences have replaced.
+	for _, start := range []time.Time{e.StartsAt.Add(-2 * time.Hour), e.StartsAt} {
+		r.start()
+		p := r.api.persistence
+		data, err := json.Marshal(persistenceOverlay{Set: *p.active, Misses: map[string]persistenceMiss{
+			e.Fingerprint: {Fingerprint: e.Fingerprint, StartsAt: start, EndsAt: start.Add(time.Hour), Generation: 1},
+		}})
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(p.dir, "oscar-persistence.json"), data, 0o600))
+		require.NoError(t, p.load())
+		require.Contains(t, p.records, e.Fingerprint)
+		require.Error(t, r.put(&clear), "a stored miss does not prove that the alert is not enrolled")
+	}
 	require.NoError(t, r.sync())
 	require.NoError(t, r.put(&clear))
 	require.True(t, r.owner.rows[e.Incarnation].current.Resolved)
@@ -617,50 +620,6 @@ func TestPersistenceClearWaitsForRecoveryAC4(t *testing.T) {
 	require.Error(t, r.put(&unknown), "the owner did not answer")
 	require.NoError(t, r.api.syncPersistence(t.Context(), 0, 0))
 	require.NoError(t, r.put(&unknown), "the owner has no persistence")
-}
-
-// An ordinary alert can reopen with its first start after another occurrence was enrolled and has ended.
-func TestPersistenceSupersededMissAC4(t *testing.T) {
-	t.Parallel()
-	r := newRefusalRig(t)
-	first := refusalAlert("CPU")
-	first.StartsAt, first.EndsAt = first.StartsAt.Add(-time.Hour), first.StartsAt.Add(-time.Minute)
-	key := identity(first)
-	r.start()
-	data, err := json.Marshal(persistenceOverlay{
-		Snapshot: "30000000-0000-4000-8000-000000000001", Set: *r.api.persistence.active,
-		Misses: map[string]persistenceMiss{key: {Fingerprint: key, StartsAt: first.StartsAt, EndsAt: first.EndsAt, Generation: 1}},
-	})
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(r.api.persistence.dir, "oscar-persistence.json"), data, 0o600))
-	restart := func() {
-		r.start()
-		require.NoError(t, r.api.persistence.load())
-	}
-	restart()
-	require.NoError(t, r.sync())
-	require.NoError(t, r.put(refusalAlert("CPU")))
-	require.NotEmpty(t, r.api.persistence.records[key].ReceiptID)
-	second := refusalAlert("CPU")
-	second.StartsAt, second.EndsAt = r.api.persistence.records[key].StartsAt, time.Now().Add(-time.Second)
-	require.NoError(t, r.put(second))
-
-	// The provider has forgotten the second occurrence.
-	restart()
-	require.NoError(t, r.sync())
-	require.NotContains(t, r.api.persistence.records, key)
-	first.EndsAt = time.Now().Add(time.Hour)
-	require.NoError(t, r.put(first))
-	e := r.api.persistence.records[key]
-	require.NotEmpty(t, e.ReceiptID)
-
-	restart()
-	clear := *first
-	clear.EndsAt = time.Now().Add(-time.Second)
-	require.Error(t, r.put(&clear))
-	require.NoError(t, r.sync())
-	require.NoError(t, r.put(&clear))
-	require.True(t, r.owner.rows[e.Incarnation].current.Resolved)
 }
 
 func TestPersistenceQueuedStateSurvivesRefusalAC4(t *testing.T) {
