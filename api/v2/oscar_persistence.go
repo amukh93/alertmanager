@@ -81,6 +81,7 @@ type nativePersistence struct {
 	busy          map[string]int // Alert to the last scan that skipped a file of it.
 	refusals      map[string]int // Receipt to the scan of its first refusal.
 	unproven      bool           // A refusal in this pass did not prove the term.
+	waiting       map[string]int // Alert to the last scan that left a state of it for a later scan.
 	compatible    func() bool
 	claimed       int64
 	debt          atomic.Bool // Work is left for a scan that has not started yet.
@@ -109,7 +110,7 @@ func newPersistence(dir string) *nativePersistence {
 	_ = empty.Compile()
 	return &nativePersistence{
 		active: empty, runtime: uuid.NewString(), dir: dir, now: time.Now,
-		replaying: map[string]bool{}, refusals: map[string]int{}, busy: map[string]int{}, records: map[string]persistenceEvent{}, inflight: map[string]bool{},
+		replaying: map[string]bool{}, refusals: map[string]int{}, busy: map[string]int{}, waiting: map[string]int{}, records: map[string]persistenceEvent{}, inflight: map[string]bool{},
 		newKeys: map[string]bool{}, preparing: map[string]persistenceEvent{}, verify: map[string]bool{}, expired: map[string]*alert.Alert{}, expiry: make(chan *alert.Alert, 65536), wake: make(chan struct{}, 1),
 	}
 }
@@ -220,6 +221,9 @@ func (p *nativePersistence) prepareLocked(a *alert.Alert, expected string, now t
 	}
 	managed := a.ManagedMember.Episode != ""
 	resolved := a.ResolvedAt(now) || a.ManagedOperationKind == "clear"
+	if p.held(key, old) {
+		return persistenceEvent{}, errUnverified
+	}
 	if expected != "" && expected != old.ReceiptID {
 		return persistenceEvent{}, errStale
 	}
@@ -517,11 +521,17 @@ func (p *nativePersistence) beginTransition(ctx context.Context, a *alert.Alert,
 	return receipt, nil
 }
 
+// held reports whether a file with a later state of a committed record is still waiting. Caller holds p.mu.
+func (p *nativePersistence) held(key string, e persistenceEvent) bool {
+	_, waiting := p.waiting[key]
+	return waiting && e.Operation == "commit" && e.ReceiptID != ""
+}
+
 func (p *nativePersistence) guard(key, incarnation string, resolved bool) func() bool {
 	return func() bool {
 		p.mu.RLock()
 		defer p.mu.RUnlock()
 		e := p.records[key]
-		return p.term != 0 && p.term == e.Term && !p.inflight[key] && e.Operation == "commit" && e.Incarnation == incarnation && e.Resolved == resolved && !e.Persistence.Unknown
+		return p.term != 0 && p.term == e.Term && !p.inflight[key] && !p.held(key, e) && e.Operation == "commit" && e.Incarnation == incarnation && e.Resolved == resolved && !e.Persistence.Unknown
 	}
 }

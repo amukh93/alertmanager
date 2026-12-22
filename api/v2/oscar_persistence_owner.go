@@ -111,7 +111,7 @@ func (api *API) persistenceExpired(a *alert.Alert) {
 	p := api.persistence
 	key := identity(a)
 	p.mu.Lock()
-	if p.inflight[key] {
+	if p.inflight[key] || p.held(key, p.records[key]) {
 		p.expired[key] = a
 		p.mu.Unlock()
 		return
@@ -322,6 +322,22 @@ func (api *API) recoverPersistence(ctx context.Context, term int64) error {
 	if p.scan != nil {
 		return errReplayPending
 	}
+	p.mu.Lock()
+	var expired []*alert.Alert
+	for key, scan := range p.waiting {
+		if scan == p.scans {
+			continue
+		}
+		delete(p.waiting, key)
+		if a := p.expired[key]; a != nil && !p.inflight[key] {
+			delete(p.expired, key)
+			expired = append(expired, a)
+		}
+	}
+	p.mu.Unlock()
+	for _, a := range expired {
+		p.expiry <- a
+	}
 	p.scans++
 	if len(p.refusals) == 0 {
 		clear(p.busy)
@@ -461,6 +477,7 @@ func (api *API) replayJournal(ctx context.Context, term int64, name string) erro
 			return refusal
 		}
 		if final, err := p.refusedForGood(ctx, key, e); err != nil || !final {
+			p.wait(key)
 			return err
 		}
 	} else if e.Operation == "commit" {
@@ -477,22 +494,11 @@ func (api *API) replayJournal(ctx context.Context, term int64, name string) erro
 			return err
 		}
 		p.debt.Store(true)
-		set := config.PersistenceSet{Revision: next.Persistence.Revision, Rules: next.Persistence.Rules}
-		if len(set.Rules) > 0 {
-			if err := set.Compile(); err != nil {
-				return err
-			}
-			next.Persistence.Rules = set.Rules
-		}
+		p.wait(key)
 		p.mu.Lock()
-		switch record := p.records[key]; record.ReceiptID {
-		case next.ReceiptID:
+		if record := p.records[key]; record.ReceiptID == next.ReceiptID {
 			record.original = nil
 			p.records[key] = record
-		case e.ReceiptID:
-			// After a restart only the file knows the later state. Hold the alert until the owner has it.
-			next.Operation = "unconfirmed"
-			p.records[key] = *next
 		}
 		p.mu.Unlock()
 	}
@@ -503,6 +509,13 @@ func (api *API) replayJournal(ctx context.Context, term int64, name string) erro
 		return err
 	}
 	return nil
+}
+
+// After a restart only the file knows the later state. Hold the alert until a scan leaves none of it.
+func (p *nativePersistence) wait(key string) {
+	p.mu.Lock()
+	p.waiting[key] = p.scans
+	p.mu.Unlock()
 }
 
 func (p *nativePersistence) skipBusy(key string) {
@@ -587,7 +600,7 @@ func (p *nativePersistence) admit(ctx context.Context, a *alert.Alert) (provider
 			if !ok || direct && (e.Incarnation != restored.Incarnation || e.Resolved != restored.Resolved || !projectionMatches(a, e)) {
 				return false
 			}
-			if e.Fingerprint != fp || !e.StartsAt.Equal(start) || p.inflight[key] {
+			if e.Fingerprint != fp || !e.StartsAt.Equal(start) || p.inflight[key] || p.held(key, e) {
 				return false
 			}
 			return e.ReceiptID == "" || p.term > 0 && e.Term == p.term && e.Operation == "commit" && !e.Persistence.Unknown

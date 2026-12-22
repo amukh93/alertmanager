@@ -748,3 +748,77 @@ func TestPersistenceRefusedAnswerKeepsConnection(t *testing.T) {
 	require.Error(t, err)
 	require.NotErrorIs(t, err, errRefused, "an answer that was cut off is not a refusal")
 }
+
+// The owner refuses the waiting files in the first scan, as it does while another receipt holds the reservation.
+func TestPersistenceRestartHoldsRefusedStateAC4(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"clear", "refresh with queued clear", "refused for good"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newRefusalRig(t)
+			r.start()
+			require.NoError(t, r.sync())
+			firing := refusalAlert("CPU")
+			require.NoError(t, r.put(firing))
+			e := r.api.persistence.records[identity(firing)]
+			row := r.owner.rows[e.Incarnation]
+			require.NotNil(t, row.current)
+			next := func(old persistenceEvent, n int, resolved bool) persistenceEvent {
+				old.Generation++
+				old.ReceiptID = fmt.Sprintf("20000000-0000-4000-8000-%012d", n)
+				if resolved {
+					old.Resolved, old.Alert.EndsAt = true, time.Now().UTC()
+				}
+				return old
+			}
+			waiting := next(e, 1, name != "refresh with queued clear")
+			if name == "refresh with queued clear" {
+				clear := next(waiting, 2, true)
+				clear.original = &waiting
+				require.NoError(t, r.api.persistence.journal(clear))
+			} else {
+				require.NoError(t, r.api.persistence.journal(waiting))
+			}
+			blocked := true
+			r.owner.before = func(sent persistenceEvent) int {
+				if blocked && sent.ReceiptID == waiting.ReceiptID {
+					return http.StatusConflict
+				}
+				return 0
+			}
+			r.start()
+			require.NoError(t, r.sync())
+			require.True(t, r.open())
+			require.NoError(t, r.put(refusalAlert("Unrelated")))
+			stored, err := r.api.alerts.Get(firing.Fingerprint())
+			require.NoError(t, err)
+			require.False(t, stored.PersistenceReady())
+			check := func() error {
+				_, err := r.api.checkPersistence(t.Context(), persistenceCheck{
+					Source: e.Source, Incarnation: e.Incarnation, Fingerprint: e.Fingerprint, StartsAt: e.StartsAt,
+					Term: r.owner.term, Generation: e.Generation, Revision: e.Persistence.Revision, Digest: e.Persistence.Digest,
+				})
+				return err
+			}
+			require.Error(t, check())
+			require.Error(t, r.put(firing), "a repeated firing does not overtake the waiting state")
+			r.api.persistenceExpired(stored)
+			require.Empty(t, r.api.persistence.expiry, "the expiry waits as well")
+
+			if name == "refused for good" {
+				r.settle(3)
+				require.FileExists(t, r.aside(waiting))
+				require.True(t, stored.PersistenceReady(), "the state that the owner holds is in force again")
+				require.NoError(t, check())
+				require.NoError(t, r.put(firing))
+				require.Len(t, r.api.persistence.expiry, 1)
+				return
+			}
+			blocked = false
+			r.settle(4)
+			require.True(t, row.current.Resolved)
+			require.Empty(t, r.active())
+			require.NoDirExists(t, filepath.Join(r.api.persistence.dir, "refused"))
+		})
+	}
+}
