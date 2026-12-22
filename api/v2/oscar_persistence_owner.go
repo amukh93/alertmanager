@@ -579,6 +579,7 @@ func (api *API) setAside(key, name, operation, receipt string, reason error) err
 	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
+	// No sync: after a crash the file is in one of the two directories, and replay sets it aside again.
 	if err := os.Rename(name, target); err != nil {
 		return err
 	}
@@ -590,7 +591,7 @@ func (api *API) setAside(key, name, operation, receipt string, reason error) err
 		delete(p.verify, key)
 	}
 	p.mu.Unlock()
-	return errors.Join(syncPath(dir), p.syncDirectory())
+	return nil
 }
 
 func (p *nativePersistence) admit(ctx context.Context, a *alert.Alert) (provider.PersistenceReceipt, error) {

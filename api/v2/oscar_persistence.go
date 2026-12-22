@@ -369,11 +369,7 @@ func (p *nativePersistence) stagePersistence(data []byte) (string, error) {
 }
 
 func (p *nativePersistence) syncDirectory() error {
-	return syncPath(p.dir)
-}
-
-func syncPath(name string) error {
-	dir, err := os.Open(name)
+	dir, err := os.Open(p.dir)
 	if err != nil {
 		return err
 	}
