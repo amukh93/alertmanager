@@ -507,6 +507,11 @@ func (p *nativePersistence) beginTransition(ctx context.Context, a *alert.Alert,
 			p.records[key] = e
 			p.highWater = max(p.highWater, len(p.records))
 			p.mu.Unlock()
+			if e.ReceiptID != "" {
+				if err := p.supersedeMiss(key); err != nil {
+					return err
+				}
+			}
 			if reserveErr == nil && prior.Source == "direct" && prior.ReceiptID != "" && !prior.Persistence.Unknown && len(prior.Persistence.Rules) == 0 {
 				_ = os.Remove(p.extensionPath(prior))
 			}
@@ -523,6 +528,26 @@ func (p *nativePersistence) beginTransition(ctx context.Context, a *alert.Alert,
 		return nil
 	}
 	return receipt, nil
+}
+
+// supersedeMiss retires the miss of an earlier occurrence, which would vouch for its start after a restart.
+func (p *nativePersistence) supersedeMiss(key string) error {
+	p.cutoverGate.RLock()
+	defer p.cutoverGate.RUnlock()
+	p.mu.RLock()
+	_, ok := p.misses[key]
+	p.mu.RUnlock()
+	if !ok {
+		return nil
+	}
+	if err := p.retireMiss(key); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	delete(p.misses, key)
+	p.version++
+	p.mu.Unlock()
+	return nil
 }
 
 // held reports whether a file with a state that memory does not know is still waiting. An unconfirmed
