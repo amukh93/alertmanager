@@ -5,7 +5,8 @@
   directory after its second refusal, with an error in the log, and the other files are replayed.
 - Fixed: alerts that arrived during the replay could keep admission closed for as long as they kept arriving.
 - Unchanged: while the owner cannot be reached or another process holds the term, all files stay and are tried again.
-- No configuration change. Rollback: the previous image starts with these files and ignores `refused/`.
+- No configuration change. Rollback: settle outstanding receipts first, as before any downgrade. The previous image
+  ignores `refused/`, and a new refused file blocks it again.
 
 ## Unreleased — An escalated alert closes when its source clears it (OSC-1403)
 

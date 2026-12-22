@@ -7,6 +7,7 @@ package v2
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"syscall"
 	"testing"
@@ -14,34 +15,33 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A named pipe gives each of the two reads of one replay its own content.
+// A named pipe holds the first of the two reads of one replay open while the file is replaced.
 func TestPersistenceReplacedFileKeepsAdmissionAC2(t *testing.T) {
 	t.Parallel()
 	r := newRefusalRig(t)
 	require.NoError(t, r.sync())
 	require.True(t, r.open())
-	e := refusalEvent(1, "CPU", 1, false)
-	name := r.api.persistence.receiptPath(e)
+	p := r.api.persistence
+	first := refusalEvent(1, "CPU", 1, false)
+	name := p.receiptPath(first)
 	require.NoError(t, syscall.Mkfifo(name, 0o600))
-	written := make(chan error, 1)
+	replaced := make(chan error, 1)
 	go func() {
-		for _, generation := range []int64{1, 2} {
-			e.Generation = generation
-			data, err := json.Marshal(e)
-			if err == nil {
-				err = os.WriteFile(name, data, 0o600)
-			}
-			if err != nil {
-				written <- err
-				return
-			}
+		// Opening succeeds when the replay has opened its end.
+		pipe, err := os.OpenFile(name, os.O_WRONLY, 0)
+		if err == nil {
+			second := first
+			second.Generation = 2
+			err = errors.Join(json.NewEncoder(pipe).Encode(first), p.journal(second), pipe.Close())
 		}
-		written <- nil
+		replaced <- err
 	}()
-	r.api.persistence.debt.Store(true)
+	p.debt.Store(true)
 	require.NoError(t, r.sync())
-	require.NoError(t, <-written)
+	require.NoError(t, <-replaced)
 	require.True(t, r.open(), "a replaced file is not a lost owner")
 	require.FileExists(t, name)
 	require.False(t, r.idle(), "the file is read again")
+	r.settle(2)
+	require.Empty(t, r.active())
 }

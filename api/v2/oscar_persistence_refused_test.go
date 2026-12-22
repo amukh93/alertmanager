@@ -5,11 +5,13 @@ package v2
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -24,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/prometheus/alertmanager/alert"
+	"github.com/prometheus/alertmanager/config"
 	"github.com/prometheus/alertmanager/eventrecorder"
 	"github.com/prometheus/alertmanager/provider/mem"
 )
@@ -38,6 +41,7 @@ type refusalOwner struct {
 	term     int64
 	rows     map[string]*refusalRow
 	requests int
+	sent     map[string]int
 	delay    time.Duration
 	// before runs outside the lock and can answer in place of the owner. Status -1 drops the connection.
 	before func(persistenceEvent) int
@@ -61,6 +65,7 @@ func (o *refusalOwner) apply(e persistenceEvent) int {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.requests++
+	o.sent[e.Operation]++
 	if e.Term != o.term {
 		return http.StatusConflict
 	}
@@ -189,7 +194,7 @@ func newRefusalRig(t *testing.T) *refusalRig {
 	t.Helper()
 	log := &bytes.Buffer{}
 	logger := promslog.New(&promslog.Config{Writer: log})
-	owner := &refusalOwner{term: 1, rows: map[string]*refusalRow{}}
+	owner := &refusalOwner{term: 1, rows: map[string]*refusalRow{}, sent: map[string]int{}}
 	client := managedTestClient(t, "http", "")
 	client.http.Transport = ownerTransport(owner.serve)
 	store, err := mem.NewAlerts(t.Context(), time.Hour, 0, nil, promslog.NewNopLogger(), eventrecorder.NopRecorder(), prometheus.NewRegistry(), nil)
@@ -593,4 +598,153 @@ func TestPersistenceSetAsideFilesAreNotScannedAC2(t *testing.T) {
 	}
 	require.NoError(t, r.sync())
 	require.True(t, r.open() && r.idle())
+}
+
+// start runs a new process on the same directory and owner, with the real provider hooks.
+func (r *refusalRig) start() {
+	r.Helper()
+	store, err := mem.NewAlerts(r.Context(), time.Hour, 0, nil, promslog.NewNopLogger(), eventrecorder.NopRecorder(), prometheus.NewRegistry(), nil)
+	require.NoError(r, err)
+	r.Cleanup(store.Close)
+	store.EnableManaged()
+	p := newPersistence(r.api.persistence.dir)
+	p.active = &config.PersistenceSet{Revision: 1, Rules: []config.PersistenceRule{{
+		ID: "00000000-0000-4000-8000-000000000001", Name: "CPU", DurationSeconds: 1, Actions: []string{"email"},
+		Matchers: []config.ManagedInhibitionMatcher{{Label: "alertname", Operator: "=", Value: "CPU"}},
+	}}}
+	require.NoError(r, p.active.Compile())
+	p.verified = true
+	p.current, p.send = store.Get, r.api.sendPersistence
+	p.restrictions = func(context.Context, *alert.Alert) (bool, bool, error) { return false, false, nil }
+	store.SetPersistence(p.admit, func(*alert.Alert) {})
+	r.api.alerts, r.api.persistence = store, p
+	r.owner.term++
+}
+
+func (r *refusalRig) put(a *alert.Alert) error { return r.api.alerts.Put(r.Context(), a) }
+
+func TestPersistenceRestartHoldsQueuedClearAC4(t *testing.T) {
+	t.Parallel()
+	r := newRefusalRig(t)
+	r.start()
+	require.NoError(t, r.sync())
+	r.owner.before = func(persistenceEvent) int { return http.StatusServiceUnavailable }
+	firing := refusalAlert("CPU")
+	require.Error(t, r.put(firing))
+	clear := *firing
+	clear.EndsAt = time.Now().UTC()
+	require.Error(t, r.put(&clear))
+	require.Len(t, r.active(), 1, "the clear waits in the file of the firing")
+
+	r.owner.before = nil
+	r.start()
+	require.NoError(t, r.sync())
+	require.True(t, r.open())
+	require.Len(t, r.active(), 1, "the clear is not sent yet")
+	stored, err := r.api.alerts.Get(firing.Fingerprint())
+	require.NoError(t, err)
+	require.False(t, stored.PersistenceReady(), "a firing with a waiting clear is not sent")
+	var row *refusalRow
+	for _, row = range r.owner.rows {
+	}
+	e := row.current
+	_, err = r.api.checkPersistence(t.Context(), persistenceCheck{
+		Source: e.Source, Incarnation: e.Incarnation, Fingerprint: e.Fingerprint, StartsAt: e.StartsAt,
+		Term: r.owner.term, Generation: e.Generation, Revision: e.Persistence.Revision, Digest: e.Persistence.Digest,
+	})
+	require.Error(t, err, "no action is released")
+	require.Error(t, r.put(firing), "a repeated firing does not overtake the clear")
+	require.NoError(t, r.put(refusalAlert("Unrelated")))
+
+	r.settle(3)
+	require.True(t, row.current.Resolved)
+	require.Empty(t, r.active())
+	require.NoDirExists(t, filepath.Join(r.api.persistence.dir, "refused"))
+}
+
+func TestPersistenceUnrelatedBusyFileAC1(t *testing.T) {
+	t.Parallel()
+	r := newRefusalRig(t)
+	refused, busy := r.refusedFile(1), r.validFile(2)
+	r.api.persistence.inflight[busy.Fingerprint] = true
+	for range 3 {
+		require.NoError(t, r.sync())
+		require.True(t, r.open())
+	}
+	require.FileExists(t, r.aside(refused))
+	require.Equal(t, []string{r.api.persistence.receiptPath(busy)}, r.active())
+}
+
+func TestPersistenceRefusalRequestsAC1(t *testing.T) {
+	t.Parallel()
+	r := newRefusalRig(t)
+	for i := range 99 {
+		r.refusedFile(i)
+	}
+	require.NoError(t, r.sync())
+	require.Equal(t, map[string]int{"reserve": 99, "commit": 99, "cancel": 99, "wake": 1}, r.owner.sent)
+	require.NoError(t, r.sync())
+	require.Equal(t, map[string]int{"reserve": 198, "commit": 198, "cancel": 198, "wake": 100}, r.owner.sent)
+	require.Empty(t, r.active())
+}
+
+// The owner takes over between the refusals and the end of the pass.
+func TestPersistenceLostTermAfterRefusalAC3(t *testing.T) {
+	t.Parallel()
+	r := newRefusalRig(t)
+	r.refusedFile(1)
+	r.owner.before = func(e persistenceEvent) int {
+		if e.Operation == "wake" {
+			return http.StatusConflict
+		}
+		return 0
+	}
+	for range 3 {
+		require.Error(t, r.sync())
+		require.False(t, r.open())
+	}
+	require.Len(t, r.active(), 1)
+}
+
+func TestPersistenceReservationOfSetAsideFileAC2(t *testing.T) {
+	t.Parallel()
+	r := newRefusalRig(t)
+	reserved := refusalEvent(1, "CPU", 1, false)
+	r.owner.rows[reserved.Incarnation] = &refusalRow{reservation: &reserved}
+	// The owner accepts neither this commit nor its cancel, and keeps the reservation.
+	stored := reserved
+	stored.Silenced = true
+	require.NoError(t, r.api.persistence.journal(stored))
+	r.settle(3)
+	require.FileExists(t, r.aside(stored))
+	require.Equal(t, 1, r.owner.reservations())
+	r.start()
+	require.NoError(t, r.sync())
+	require.True(t, r.open())
+	require.Zero(t, r.owner.reservations())
+	require.FileExists(t, r.aside(stored))
+}
+
+func TestPersistenceRefusedAnswerKeepsConnection(t *testing.T) {
+	t.Parallel()
+	peers, short := map[string]bool{}, false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		peers[req.RemoteAddr] = true
+		if short {
+			w.Header().Set("Content-Length", "100")
+		}
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"detail":"native_persistence_conflict"}`))
+	}))
+	defer server.Close()
+	client := managedTestClient(t, "http", "")
+	managedTestDial(t, client, server)
+	for range 5 {
+		require.ErrorIs(t, client.call(t.Context(), "persistence", map[string]any{}, nil), errRefused)
+	}
+	require.Len(t, peers, 1)
+	short = true
+	err := client.call(t.Context(), "persistence", map[string]any{}, nil)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, errRefused, "an answer that was cut off is not a refusal")
 }

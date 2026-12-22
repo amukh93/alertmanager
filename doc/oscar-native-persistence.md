@@ -103,4 +103,6 @@ separate. Eligibility is the earliest time an action may proceed.
 
 For rollback, stop new enrollment, verify settlement of every outstanding
 receipt and only then downgrade the paired applications. Removing a key or
-deleting files cannot release or reconcile a pending action.
+deleting files cannot release or reconcile a pending action. An image from
+before the `refused/` directory ignores it, and a new refused handoff stops
+its intake again.

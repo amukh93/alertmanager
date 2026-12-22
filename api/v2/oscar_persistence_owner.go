@@ -269,7 +269,13 @@ func (api *API) recoverPersistence(ctx context.Context, term int64) error {
 			}
 			if _, err := os.Stat(p.receiptPath(event)); err != nil {
 				// A new owner cannot infer acceptance or refusal from missing local evidence.
-				return errUnverified
+				if _, err := os.Stat(p.refusedPath(event.ReceiptID)); err != nil {
+					return errUnverified
+				}
+				event.Operation, event.Term = "cancel", term
+				if err := p.send(ctx, event); err != nil {
+					return err
+				}
 			}
 		}
 		cursor = page.Cursor
@@ -280,7 +286,6 @@ func (api *API) recoverPersistence(ctx context.Context, term int64) error {
 	}
 	if p.scan == nil {
 		p.debt.Store(false)
-		p.busy = false
 		dir, err := os.Open(p.dir)
 		if err != nil {
 			return err
@@ -308,11 +313,18 @@ func (api *API) recoverPersistence(ctx context.Context, term int64) error {
 			return err
 		}
 	}
+	if p.unproven {
+		if err := p.send(ctx, persistenceEvent{Operation: "wake", Term: term}); err != nil {
+			return err
+		}
+		p.unproven = false
+	}
 	if p.scan != nil {
 		return errReplayPending
 	}
-	if !p.busy {
-		p.scans++
+	p.scans++
+	if len(p.refusals) == 0 {
+		clear(p.busy)
 	}
 	return nil
 }
@@ -414,7 +426,7 @@ func (api *API) replayJournal(ctx context.Context, term int64, name string) erro
 	p.mu.Lock()
 	if p.inflight[key] || p.replaying[key] {
 		p.mu.Unlock()
-		p.skipBusy()
+		p.skipBusy(key)
 		return nil
 	}
 	p.replaying[key] = true
@@ -426,7 +438,7 @@ func (api *API) replayJournal(ctx context.Context, term int64, name string) erro
 		return err
 	}
 	if !bytes.Equal(data, current) {
-		p.skipBusy()
+		p.skipBusy(key)
 		return nil
 	}
 	e.Term = term
@@ -448,7 +460,7 @@ func (api *API) replayJournal(ctx context.Context, term int64, name string) erro
 		if !errors.Is(refusal, errRefused) {
 			return refusal
 		}
-		if final, err := p.refusedForGood(ctx, e); err != nil || !final {
+		if final, err := p.refusedForGood(ctx, key, e); err != nil || !final {
 			return err
 		}
 	} else if e.Operation == "commit" {
@@ -465,10 +477,22 @@ func (api *API) replayJournal(ctx context.Context, term int64, name string) erro
 			return err
 		}
 		p.debt.Store(true)
+		set := config.PersistenceSet{Revision: next.Persistence.Revision, Rules: next.Persistence.Rules}
+		if len(set.Rules) > 0 {
+			if err := set.Compile(); err != nil {
+				return err
+			}
+			next.Persistence.Rules = set.Rules
+		}
 		p.mu.Lock()
-		if record := p.records[key]; record.ReceiptID == next.ReceiptID {
+		switch record := p.records[key]; record.ReceiptID {
+		case next.ReceiptID:
 			record.original = nil
 			p.records[key] = record
+		case e.ReceiptID:
+			// After a restart only the file knows the later state. Hold the alert until the owner has it.
+			next.Operation = "unconfirmed"
+			p.records[key] = *next
 		}
 		p.mu.Unlock()
 	}
@@ -481,38 +505,51 @@ func (api *API) replayJournal(ctx context.Context, term int64, name string) erro
 	return nil
 }
 
-func (p *nativePersistence) skipBusy() {
-	p.busy = true
+func (p *nativePersistence) skipBusy(key string) {
+	p.busy[key] = p.scans
 	p.debt.Store(true)
 }
 
-// A refusal can depend on a file that was not replayed yet. It is final when the
-// owner repeats it after a complete scan, and the term is still current.
-func (p *nativePersistence) refusedForGood(ctx context.Context, e persistenceEvent) (bool, error) {
-	// Release the reservation now, another file can wait for it.
-	e.Operation = "cancel"
-	if err := p.send(ctx, e); err != nil {
-		if !errors.Is(err, errRefused) {
+// A refusal can depend on another file of the same alert that was not replayed yet. It is final
+// when the owner repeats it after a complete scan that skipped no such file, under a current term.
+func (p *nativePersistence) refusedForGood(ctx context.Context, key string, e persistenceEvent) (bool, error) {
+	proven := false
+	if e.Operation == "commit" {
+		// Release the reservation now, another file can wait for it.
+		e.Operation = "cancel"
+		err := p.send(ctx, e)
+		if err != nil && !errors.Is(err, errRefused) {
 			return false, err
 		}
+		proven = err == nil
+	}
+	first, seen := p.refusals[e.ReceiptID]
+	skipped, busy := p.busy[key]
+	if !seen || p.scans <= first || busy && skipped >= first {
+		p.refusals[e.ReceiptID] = p.scans
+		// One request at the end of the pass proves the term for all of them.
+		p.unproven = p.unproven || !proven
+		return false, nil
+	}
+	if !proven {
 		if err := p.send(ctx, persistenceEvent{Operation: "wake", Term: e.Term}); err != nil {
 			return false, err
 		}
 	}
-	first, seen := p.refusals[e.ReceiptID]
-	if !seen {
-		p.refusals[e.ReceiptID] = p.scans
-	}
-	return seen && p.scans > first, nil
+	return true, nil
+}
+
+func (p *nativePersistence) refusedPath(receipt string) string {
+	return filepath.Join(p.dir, "refused", receipt+".json")
 }
 
 func (api *API) setAside(key, name, operation, receipt string, reason error) error {
 	p := api.persistence
-	dir := filepath.Join(p.dir, "refused")
+	target := p.refusedPath(receipt)
+	dir := filepath.Dir(target)
 	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
-	target := filepath.Join(dir, receipt+".json")
 	if err := os.Rename(name, target); err != nil {
 		return err
 	}
