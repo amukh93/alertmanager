@@ -86,6 +86,8 @@ repeats it.
 An alert that repeats while its file waits gets 500, and its newer state is
 queued in that file. Once new alerts are accepted, replay sends the file and
 its queued state together, so a fast sender cannot keep the alert waiting.
+After a restart an alert is released as soon as its last file is dealt with,
+but not before the first complete scan.
 
 New alerts are accepted after the first complete scan, also when files are left
 for a later scan. Only an error from the owner or the disk, or a lost term,

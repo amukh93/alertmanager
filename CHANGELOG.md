@@ -15,6 +15,8 @@
   although the owner was available again.
 - Fixed: after a short failure of the owner, intake stayed closed until all leftover files had been read again. After the
   first complete scan of a process, it now opens as soon as the owner answers under the same term.
+- Fixed: an alert whose later state waited in a file stayed refused until the next complete scan ended, also after that
+  state had been delivered. It is now released with its last file, but not before the first complete scan (OSC-1684).
 - Changed: the log line for a stopped replay names the file.
 - Unchanged: while the owner cannot be reached or another process holds the term, all files stay and are tried again.
 - No configuration change. Rollback: settle outstanding receipts first, as before any downgrade. The previous image

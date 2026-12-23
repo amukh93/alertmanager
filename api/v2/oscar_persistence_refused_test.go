@@ -892,6 +892,83 @@ func TestPersistenceRefusedAnswerKeepsConnection(t *testing.T) {
 	require.NotErrorIs(t, err, errRefused, "an answer that was cut off is not a refusal")
 }
 
+// Many other files keep the scan going after the state that this alert waits for was delivered (OSC-1684).
+func TestPersistenceDeliveredStateEndsTheHoldAC2(t *testing.T) {
+	t.Parallel()
+	for name, expires := range map[string]bool{"repeat": false, "expiry": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newRefusalRig(t)
+			r.start()
+			require.NoError(t, r.sync())
+			r.owner.before = func(persistenceEvent) int { return http.StatusServiceUnavailable }
+			firing := refusalAlert("CPU")
+			require.Error(t, r.put(firing))
+			repeated := *firing
+			repeated.EndsAt = repeated.EndsAt.Add(time.Minute)
+			require.Error(t, r.put(&repeated))
+			r.owner.before = nil
+			r.start()
+			require.NoError(t, r.sync())
+			require.True(t, r.open())
+			p := r.api.persistence
+			files := r.active()
+			require.Len(t, files, 1, "the repeat waits in a file of its own")
+			stored, err := r.api.alerts.Get(firing.Fingerprint())
+			require.NoError(t, err)
+			if expires {
+				r.api.persistenceExpired(stored)
+				require.Empty(t, p.expiry, "the expiry waits as well")
+			}
+			require.Error(t, r.put(&repeated), "the state in the file is not delivered yet")
+			require.False(t, stored.PersistenceReady())
+
+			// One file of the running scan. The scan itself does not end.
+			scans := p.scans
+			require.NoError(t, r.api.replayJournal(t.Context(), r.owner.term, files[0]))
+			require.Equal(t, scans, p.scans)
+			stored, err = r.api.alerts.Get(firing.Fingerprint())
+			require.NoError(t, err)
+			require.True(t, stored.PersistenceReady(), "its actions are not held any longer")
+			if expires {
+				require.Len(t, p.expiry, 1)
+				require.NoError(t, r.sync())
+				require.Len(t, p.expiry, 1, "the expiry is repeated once")
+				return
+			}
+			again := repeated
+			again.EndsAt = again.EndsAt.Add(time.Minute)
+			require.NoError(t, r.put(&again))
+		})
+	}
+}
+
+// The first scan reads both files of an alert. It can still find a third one, so the hold stays.
+func TestPersistenceFirstScanKeepsTheHoldAC4(t *testing.T) {
+	t.Parallel()
+	r := newRefusalRig(t)
+	r.start()
+	require.NoError(t, r.sync())
+	r.owner.before = func(persistenceEvent) int { return http.StatusServiceUnavailable }
+	firing := refusalAlert("CPU")
+	require.Error(t, r.put(firing))
+	repeated := *firing
+	repeated.EndsAt = repeated.EndsAt.Add(time.Minute)
+	require.Error(t, r.put(&repeated))
+	r.owner.before = nil
+	r.start()
+	p := r.api.persistence
+	for range 2 {
+		files := r.active()
+		require.Len(t, files, 1)
+		require.NoError(t, r.api.replayJournal(t.Context(), r.owner.term, files[0]))
+	}
+	require.Empty(t, r.active())
+	require.True(t, p.held(identity(firing), p.records[identity(firing)]))
+	require.NoError(t, r.sync())
+	require.False(t, p.held(identity(firing), p.records[identity(firing)]))
+}
+
 // The owner refuses the waiting files in the first scan, as it does while another receipt holds the reservation.
 func TestPersistenceRestartHoldsRefusedStateAC4(t *testing.T) {
 	t.Parallel()

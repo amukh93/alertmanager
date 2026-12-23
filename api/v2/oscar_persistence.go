@@ -78,11 +78,11 @@ type nativePersistence struct {
 	verify        map[string]bool
 	expiry        chan *alert.Alert
 	scan          *os.File
-	scans         int            // Complete scans.
-	busy          map[string]int // Alert to the last scan that skipped a file of it.
-	refusals      map[string]int // Receipt to the scan of its first refusal.
-	unproven      bool           // A refusal in this pass did not prove the term.
-	waiting       map[string]int // Alert to the last scan that left a state of it for a later scan.
+	scans         int                       // Complete scans.
+	busy          map[string]int            // Alert to the last scan that skipped a file of it.
+	refusals      map[string]int            // Receipt to the scan of its first refusal.
+	unproven      bool                      // A refusal in this pass did not prove the term.
+	waiting       map[string]map[string]int // Alert to the receipts whose files it waits for, each with the last scan that left the file.
 	compatible    func() bool
 	claimed       int64
 	debt          atomic.Bool // Work is left for a scan that has not started yet.
@@ -111,7 +111,7 @@ func newPersistence(dir string) *nativePersistence {
 	_ = empty.Compile()
 	return &nativePersistence{
 		active: empty, runtime: uuid.NewString(), dir: dir, now: time.Now,
-		replaying: map[string]bool{}, refusals: map[string]int{}, busy: map[string]int{}, waiting: map[string]int{}, records: map[string]persistenceEvent{}, inflight: map[string]bool{},
+		replaying: map[string]bool{}, refusals: map[string]int{}, busy: map[string]int{}, waiting: map[string]map[string]int{}, records: map[string]persistenceEvent{}, inflight: map[string]bool{},
 		newKeys: map[string]bool{}, preparing: map[string]persistenceEvent{}, verify: map[string]bool{}, expired: map[string]*alert.Alert{}, expiry: make(chan *alert.Alert, 65536), wake: make(chan struct{}, 1),
 	}
 }

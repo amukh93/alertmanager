@@ -338,13 +338,13 @@ func (api *API) recoverPersistence(ctx context.Context, term int64) error {
 	p.mu.Lock()
 	p.recovered = true
 	var expired []*alert.Alert
-	for key, scan := range p.waiting {
-		if scan == p.scans {
-			continue
+	for key, files := range p.waiting {
+		for receipt, scan := range files {
+			if scan != p.scans {
+				delete(files, receipt)
+			}
 		}
-		delete(p.waiting, key)
-		if a := p.expired[key]; a != nil && !p.inflight[key] {
-			delete(p.expired, key)
+		if a := p.endHold(key); a != nil {
 			expired = append(expired, a)
 		}
 	}
@@ -468,19 +468,31 @@ func (api *API) replayJournal(ctx context.Context, term int64, name string) erro
 	p.mu.Lock()
 	if p.inflight[key] || p.replaying[key] {
 		p.mu.Unlock()
-		p.skipBusy(key)
+		p.skipBusy(key, e.ReceiptID)
 		return nil
 	}
 	p.replaying[key] = true
 	p.mu.Unlock()
-	defer func() { p.mu.Lock(); delete(p.replaying, key); p.mu.Unlock() }()
+	defer func() {
+		p.mu.Lock()
+		delete(p.replaying, key)
+		var expired *alert.Alert
+		// The first scan can still find another file of this alert.
+		if p.scans > 0 {
+			expired = p.endHold(key)
+		}
+		p.mu.Unlock()
+		if expired != nil {
+			p.expiry <- expired
+		}
+	}()
 	// A refresh may have atomically replaced the journal before we claimed the member.
 	current, err := os.ReadFile(name)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if !bytes.Equal(data, current) {
-		p.skipBusy(key)
+		p.skipBusy(key, e.ReceiptID)
 		return nil
 	}
 	p.mu.RLock()
@@ -529,7 +541,7 @@ func (api *API) replayTransition(ctx context.Context, term int64, key, name stri
 			return nil, refusal
 		}
 		if final, err := p.refusedForGood(ctx, key, e); err != nil || !final {
-			p.wait(key)
+			p.wait(key, e.ReceiptID)
 			return nil, err
 		}
 	} else if e.Operation == "commit" {
@@ -546,7 +558,7 @@ func (api *API) replayTransition(ctx context.Context, term int64, key, name stri
 			return nil, err
 		}
 		p.debt.Store(true)
-		p.wait(key)
+		p.wait(key, next.ReceiptID)
 		p.mu.Lock()
 		if record := p.records[key]; record.ReceiptID == next.ReceiptID {
 			record.original = nil
@@ -555,34 +567,61 @@ func (api *API) replayTransition(ctx context.Context, term int64, key, name stri
 		p.mu.Unlock()
 	}
 	if refusal != nil {
-		return journal.Queued, api.setAside(key, name, journal.Operation, e.ReceiptID, refusal)
-	}
-	if err := os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := api.setAside(key, name, journal.Operation, e.ReceiptID, refusal); err != nil {
+			return nil, err
+		}
+	} else if err := os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
+	p.mu.Lock()
+	delete(p.waiting[key], e.ReceiptID)
+	p.mu.Unlock()
 	return journal.Queued, nil
 }
 
-// After a restart only the file knows the later state. Hold the alert until a scan leaves none of it.
-func (p *nativePersistence) wait(key string) {
+// After a restart only the file knows the later state. Hold the alert until the file is dealt with.
+func (p *nativePersistence) wait(key, receipt string) {
 	p.mu.Lock()
-	p.waiting[key] = p.scans
+	p.waitLocked(key, receipt)
 	p.mu.Unlock()
+}
+
+func (p *nativePersistence) waitLocked(key, receipt string) {
+	if p.waiting[key] == nil {
+		p.waiting[key] = map[string]int{}
+	}
+	p.waiting[key][receipt] = p.scans
+}
+
+// endHold releases an alert that waits for no file any longer. It returns an expiry that the caller must
+// repeat after it has released p.mu.
+func (p *nativePersistence) endHold(key string) *alert.Alert {
+	files, held := p.waiting[key]
+	if !held || len(files) > 0 {
+		return nil
+	}
+	delete(p.waiting, key)
+	a := p.expired[key]
+	if a == nil || p.inflight[key] {
+		return nil
+	}
+	delete(p.expired, key)
+	return a
 }
 
 // The owner is available, so a failure of one file leaves only its alert waiting.
 func (api *API) keep(key, receipt string, reason error) error {
 	api.logger.Error("Native persistence handoff file kept for a later scan", "receipt_id", receipt, "reason", reason)
-	api.persistence.skipBusy(key)
+	api.persistence.skipBusy(key, receipt)
 	return nil
 }
 
-func (p *nativePersistence) skipBusy(key string) {
+func (p *nativePersistence) skipBusy(key, receipt string) {
 	p.busy[key] = p.scans
 	p.mu.Lock()
 	// While admission is open, memory knows the states of all files that no scan has read.
 	if _, waiting := p.waiting[key]; waiting || p.term == 0 {
-		p.waiting[key] = p.scans
+		p.waitLocked(key, receipt)
 	}
 	p.mu.Unlock()
 	p.debt.Store(true)
