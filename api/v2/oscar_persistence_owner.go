@@ -478,6 +478,23 @@ func (api *API) replayJournal(ctx context.Context, term int64, name string) erro
 		p.skipBusy(key)
 		return nil
 	}
+	p.mu.RLock()
+	open := p.term > 0
+	p.mu.RUnlock()
+	next, err := api.replayTransition(ctx, term, key, name, journal)
+	if err != nil || next == nil || !open {
+		return err
+	}
+	// Do not leave the queued state for the next scan. A sender that repeats faster than a scan would have
+	// queued another one by then. The first scan does leave it, so that admission opens sooner.
+	_, err = api.replayTransition(ctx, term, key, p.receiptPath(*next), persistenceJournal{persistenceEvent: *next})
+	return err
+}
+
+// replayTransition sends one state to the owner. It returns the queued state when that is now a file of its own.
+func (api *API) replayTransition(ctx context.Context, term int64, key, name string, journal persistenceJournal) (*persistenceEvent, error) {
+	p := api.persistence
+	e := journal.persistenceEvent
 	e.Term = term
 	var refusal error
 	switch e.Operation {
@@ -491,37 +508,37 @@ func (api *API) replayJournal(ctx context.Context, term int64, name string) erro
 			refusal = nil
 		}
 	default:
-		return errUnverified
+		return nil, errUnverified
 	}
 	if refusal == nil {
 		refusal = p.send(ctx, e)
 	}
 	if errors.Is(refusal, errUnsettled) {
 		if err := p.send(ctx, persistenceEvent{Operation: "wake", Term: term}); err != nil {
-			return err
+			return nil, err
 		}
-		return api.keep(key, e.ReceiptID, refusal)
+		return nil, api.keep(key, e.ReceiptID, refusal)
 	}
 	if refusal != nil {
 		if !errors.Is(refusal, errRefused) {
-			return refusal
+			return nil, refusal
 		}
 		if final, err := p.refusedForGood(ctx, key, e); err != nil || !final {
 			p.wait(key)
-			return err
+			return nil, err
 		}
 	} else if e.Operation == "commit" {
 		if err := api.restorePersistence(ctx, e); err != nil {
-			return api.keep(key, e.ReceiptID, err)
+			return nil, api.keep(key, e.ReceiptID, err)
 		}
 	}
 	delete(p.refusals, e.ReceiptID)
 	if next := journal.Queued; next != nil {
 		if next.Incarnation != e.Incarnation || next.Generation <= e.Generation || next.Operation != "commit" || !managedUUID.MatchString(next.ReceiptID) {
-			return errUnverified
+			return nil, errUnverified
 		}
 		if err := p.journal(*next); err != nil {
-			return err
+			return nil, err
 		}
 		p.debt.Store(true)
 		p.wait(key)
@@ -533,12 +550,12 @@ func (api *API) replayJournal(ctx context.Context, term int64, name string) erro
 		p.mu.Unlock()
 	}
 	if refusal != nil {
-		return api.setAside(key, name, journal.Operation, e.ReceiptID, refusal)
+		return journal.Queued, api.setAside(key, name, journal.Operation, e.ReceiptID, refusal)
 	}
 	if err := os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+		return nil, err
 	}
-	return nil
+	return journal.Queued, nil
 }
 
 // After a restart only the file knows the later state. Hold the alert until a scan leaves none of it.

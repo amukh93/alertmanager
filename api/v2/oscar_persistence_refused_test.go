@@ -741,6 +741,39 @@ func TestPersistenceRestartHoldsQueuedClearAC4(t *testing.T) {
 	require.NoDirExists(t, filepath.Join(r.api.persistence.dir, "refused"))
 }
 
+func TestPersistenceRepeatFasterThanScanSettlesAC2(t *testing.T) {
+	t.Parallel()
+	for name, restart := range map[string]bool{"restart": true, "owner outage": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newRefusalRig(t)
+			r.start()
+			if !restart {
+				require.NoError(t, r.sync())
+			}
+			r.owner.before = func(persistenceEvent) int { return -1 }
+			firing := refusalAlert("CPU")
+			require.Error(t, r.put(firing))
+			repeat := func() error {
+				firing.EndsAt = firing.EndsAt.Add(time.Minute)
+				again := *firing
+				return r.put(&again)
+			}
+			require.Error(t, repeat())
+			require.Error(t, r.sync())
+			r.owner.before = nil
+			// The sender repeats once in every scan.
+			require.Eventually(t, func() bool { _ = r.sync(); return r.open() && repeat() == nil }, 5*time.Second, time.Millisecond)
+			require.LessOrEqual(t, r.api.persistence.scans, 4)
+			r.settle(3)
+			require.Empty(t, r.active())
+			stored, err := r.api.alerts.Get(firing.Fingerprint())
+			require.NoError(t, err)
+			require.True(t, stored.PersistenceReady(), "its actions are not held any longer")
+		})
+	}
+}
+
 func TestPersistenceUnrelatedBusyFileAC1(t *testing.T) {
 	t.Parallel()
 	r := newRefusalRig(t)

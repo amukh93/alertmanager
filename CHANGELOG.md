@@ -11,6 +11,8 @@
   example when its end time had passed or it had fired again.
 - Fixed: after a restart, a clear that arrived before the leftover files were read could get 200 and be lost. Until then, a
   clear without a known History receipt now gets 500 like a new firing alert, and the sender repeats it.
+- Fixed: an alert that repeated faster than one scan of the leftover files kept getting 500, and its actions stayed held,
+  although the owner was available again.
 - Changed: the log line for a stopped replay names the file.
 - Unchanged: while the owner cannot be reached or another process holds the term, all files stay and are tried again.
 - No configuration change. Rollback: settle outstanding receipts first, as before any downgrade. The previous image

@@ -83,6 +83,10 @@ Until the first complete scan, a clear without a known History receipt gets
 500, because its firing can still be at the owner or in a file. The sender
 repeats it.
 
+An alert that repeats while its file waits gets 500, and its newer state is
+queued in that file. Once new alerts are accepted, replay sends the file and
+its queued state together, so a fast sender cannot keep the alert waiting.
+
 New alerts are accepted after the first complete scan, also when files are left
 for a later scan. Only an error from the owner or the disk, or a lost term,
 closes admission again.
