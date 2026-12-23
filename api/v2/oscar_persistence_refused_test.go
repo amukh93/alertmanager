@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -739,6 +740,36 @@ func TestPersistenceRestartHoldsQueuedClearAC4(t *testing.T) {
 	require.True(t, row.current.Resolved)
 	require.Empty(t, r.active())
 	require.NoDirExists(t, filepath.Join(r.api.persistence.dir, "refused"))
+}
+
+func TestPersistenceShortOwnerFailureReopensAtOnceAC2(t *testing.T) {
+	t.Parallel()
+	r := newRefusalRig(t)
+	r.start()
+	require.NoError(t, r.sync())
+	r.owner.before = func(persistenceEvent) int { return -1 }
+	enrolled := func(instance int) *alert.Alert {
+		a := refusalAlert("CPU").Alert
+		a.Labels["instance"] = model.LabelValue(strconv.Itoa(instance))
+		return alert.New(a, time.Now(), false)
+	}
+	for i := range 250 {
+		require.Error(t, r.put(enrolled(i)))
+	}
+	require.ErrorIs(t, r.api.syncPersistence(t.Context(), -1, 0), errUnverified)
+	require.False(t, r.open())
+	r.owner.before = nil
+	_ = r.sync()
+	require.NotEmpty(t, r.active(), "the scan is not complete")
+	require.True(t, r.open())
+	require.NoError(t, r.put(enrolled(250)))
+
+	// Another process took the term: closed again, and no file is lost.
+	left := len(r.active())
+	r.owner.term++
+	require.ErrorIs(t, r.sync(), errUnverified)
+	require.False(t, r.open())
+	require.Len(t, r.active(), left)
 }
 
 func TestPersistenceRepeatFasterThanScanSettlesAC2(t *testing.T) {

@@ -89,7 +89,8 @@ its queued state together, so a fast sender cannot keep the alert waiting.
 
 New alerts are accepted after the first complete scan, also when files are left
 for a later scan. Only an error from the owner or the disk, or a lost term,
-closes admission again.
+closes admission again. After an error it opens as soon as the owner answers
+under the same term, without another complete scan.
 
 Keep the whole storage directory, including snapshot retirement logs and
 `renewal-<fingerprint>-<receipt UUID>` files. A renewal extends the end of an

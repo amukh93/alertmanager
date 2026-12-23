@@ -205,6 +205,11 @@ func (api *API) syncPersistence(ctx context.Context, version int, ownerTerm int6
 		return errUnverified
 	}
 	term := p.claimed
+	if p.scans > 0 {
+		// The owner answers again under the same term. After one complete scan memory knows all states,
+		// so admission does not wait for another one.
+		p.term = term
+	}
 	p.mu.Unlock()
 	if term == 0 || p.scan != nil || p.debt.Load() {
 		if err := api.recoverPersistence(ctx, term); err != nil {
