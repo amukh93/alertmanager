@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -19,7 +20,10 @@ import (
 	"github.com/prometheus/alertmanager/provider"
 )
 
-type persistenceRestore struct{}
+type (
+	persistenceRestore struct{}
+	persistenceReplace struct{}
+)
 
 var errReplayPending = errors.New("persistence replay in progress")
 
@@ -62,15 +66,7 @@ func (api *API) installPersistence() error {
 	p.compatible = api.conversionCallbackReady
 	p.restrictions = api.restrictions
 	p.current = api.alerts.Get
-	p.send = func(ctx context.Context, e persistenceEvent) error {
-		var ack struct{ Accepted bool }
-		if err := o.client.call(ctx, "persistence", e, &ack); err != nil || !ack.Accepted {
-			api.logger.Error("Native persistence handoff unavailable", "operation", e.Operation, "admitted_at", e.Persistence.AdmittedAt)
-			p.debt.Store(true)
-			return errUnverified
-		}
-		return nil
-	}
+	p.send = api.sendPersistence
 
 	store.SetPersistence(p.admit, func(a *alert.Alert) {
 		select {
@@ -92,6 +88,19 @@ func (api *API) installPersistence() error {
 	return nil
 }
 
+func (api *API) sendPersistence(ctx context.Context, e persistenceEvent) error {
+	var ack struct{ Accepted bool }
+	if err := api.managedOwner.client.call(ctx, "persistence", e, &ack); err != nil || !ack.Accepted {
+		api.logger.Error("Native persistence handoff unavailable", "operation", e.Operation, "admitted_at", e.Persistence.AdmittedAt)
+		api.persistence.debt.Store(true)
+		if errors.Is(err, errRefused) || errors.Is(err, errUnsettled) {
+			return fmt.Errorf("%w: %w", errUnverified, err)
+		}
+		return errUnverified
+	}
+	return nil
+}
+
 func (api *API) wakePersistence() {
 	if p := api.persistence; p != nil {
 		select {
@@ -105,7 +114,7 @@ func (api *API) persistenceExpired(a *alert.Alert) {
 	p := api.persistence
 	key := identity(a)
 	p.mu.Lock()
-	if p.inflight[key] {
+	if p.inflight[key] || p.held(key, p.records[key]) {
 		p.expired[key] = a
 		p.mu.Unlock()
 		return
@@ -186,22 +195,39 @@ func (api *API) syncPersistence(ctx context.Context, version int, ownerTerm int6
 		claimed := p.claimed
 		p.mu.Unlock()
 		if version != 1 && claimed == 0 {
+			if version == 0 {
+				p.mu.Lock()
+				p.recovered = true
+				p.mu.Unlock()
+			}
 			return nil
 		}
 		return errUnverified
 	}
 	term := p.claimed
+	if p.scans > 0 {
+		// The owner answers again under the same term. After one complete scan memory knows all states,
+		// so admission does not wait for another one.
+		p.term = term
+	}
 	p.mu.Unlock()
-	if term == 0 || p.debt.Swap(false) {
+	if term == 0 || p.scan != nil || p.debt.Load() {
 		if err := api.recoverPersistence(ctx, term); err != nil {
-			if !errors.Is(err, errReplayPending) {
+			// Files that wait for a later pass do not end a term that is already open.
+			pending := errors.Is(err, errReplayPending)
+			if !pending {
 				p.closeScan()
+				p.debt.Store(true)
 			}
 			p.mu.Lock()
-			p.term = 0
+			open := pending && p.term > 0
+			if !open {
+				p.term = 0
+			}
 			p.mu.Unlock()
-			p.debt.Store(true)
-			return err
+			if !open {
+				return err
+			}
 		}
 	}
 	p.mu.Lock()
@@ -256,7 +282,13 @@ func (api *API) recoverPersistence(ctx context.Context, term int64) error {
 			}
 			if _, err := os.Stat(p.receiptPath(event)); err != nil {
 				// A new owner cannot infer acceptance or refusal from missing local evidence.
-				return errUnverified
+				if _, err := os.Stat(p.refusedPath(event.ReceiptID)); err != nil {
+					return errUnverified
+				}
+				event.Operation, event.Term = "cancel", term
+				if err := p.send(ctx, event); err != nil {
+					return err
+				}
 			}
 		}
 		cursor = page.Cursor
@@ -266,6 +298,7 @@ func (api *API) recoverPersistence(ctx context.Context, term int64) error {
 		}
 	}
 	if p.scan == nil {
+		p.debt.Store(false)
 		dir, err := os.Open(p.dir)
 		if err != nil {
 			return err
@@ -273,17 +306,11 @@ func (api *API) recoverPersistence(ctx context.Context, term int64) error {
 		p.scan = dir
 	}
 	names, err := p.scan.Readdirnames(100)
-	if err != nil {
-		p.closeScan()
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
+	if err != nil && !errors.Is(err, io.EOF) {
 		return err
 	}
 	if len(names) < 100 {
 		p.closeScan()
-	} else {
-		p.debt.Store(true)
 	}
 	for _, file := range names {
 		if strings.HasPrefix(file, "renewal-") {
@@ -296,11 +323,38 @@ func (api *API) recoverPersistence(ctx context.Context, term int64) error {
 			continue
 		}
 		if err := api.replayJournal(ctx, term, filepath.Join(p.dir, file)); err != nil {
-			return err
+			return fmt.Errorf("replay %s: %w", file, err)
 		}
 	}
-	if p.scan != nil || p.debt.Load() {
+	if p.unproven {
+		if err := p.send(ctx, persistenceEvent{Operation: "wake", Term: term}); err != nil {
+			return err
+		}
+		p.unproven = false
+	}
+	if p.scan != nil {
 		return errReplayPending
+	}
+	p.mu.Lock()
+	p.recovered = true
+	var expired []*alert.Alert
+	for key, files := range p.waiting {
+		for receipt, scan := range files {
+			if scan != p.scans {
+				delete(files, receipt)
+			}
+		}
+		if a := p.endHold(key); a != nil {
+			expired = append(expired, a)
+		}
+	}
+	p.mu.Unlock()
+	for _, a := range expired {
+		p.expiry <- a
+	}
+	p.scans++
+	if len(p.refusals) == 0 {
+		clear(p.busy)
 	}
 	return nil
 }
@@ -328,6 +382,21 @@ func (api *API) restorePersistence(ctx context.Context, e persistenceEvent) erro
 	if e.Source == "managed" {
 		key = e.EpisodeKey
 	}
+	if e.Source == "direct" && p.current != nil {
+		if current, err := p.current(e.Alert.Fingerprint()); err == nil {
+			// The provider holds one occurrence of an alert. The later one counts.
+			if e.StartsAt.Before(current.StartsAt) {
+				return nil
+			}
+			if e.StartsAt.After(current.StartsAt) {
+				ctx = context.WithValue(ctx, persistenceReplace{}, true)
+			}
+			// The provider keeps the later end when it merges two states of one occurrence.
+			if e.StartsAt.Equal(current.StartsAt) && current.EndsAt.After(e.Alert.EndsAt) && (!e.Resolved || current.ResolvedAt(p.now())) {
+				e.Alert.EndsAt = current.EndsAt
+			}
+		}
+	}
 	p.mu.Lock()
 	old := p.records[key]
 	if old.Incarnation == e.Incarnation && old.Generation > e.Generation && old.Operation == "unconfirmed" {
@@ -350,9 +419,6 @@ func (api *API) restorePersistence(ctx context.Context, e persistenceEvent) erro
 	p.mu.Unlock()
 	if e.Source == "direct" && p.current != nil {
 		if current, err := p.current(e.Alert.Fingerprint()); err == nil {
-			if !current.StartsAt.Equal(e.StartsAt) {
-				return errUnverified
-			}
 			if projectionMatches(current, e) && old.Incarnation == e.Incarnation && old.Generation == e.Generation {
 				return nil
 			}
@@ -402,49 +468,217 @@ func (api *API) replayJournal(ctx context.Context, term int64, name string) erro
 	p.mu.Lock()
 	if p.inflight[key] || p.replaying[key] {
 		p.mu.Unlock()
-		return errUnverified
+		p.skipBusy(key, e.ReceiptID)
+		return nil
 	}
 	p.replaying[key] = true
 	p.mu.Unlock()
-	defer func() { p.mu.Lock(); delete(p.replaying, key); p.mu.Unlock() }()
+	defer func() {
+		p.mu.Lock()
+		delete(p.replaying, key)
+		var expired *alert.Alert
+		// The first scan can still find another file of this alert.
+		if p.scans > 0 {
+			expired = p.endHold(key)
+		}
+		p.mu.Unlock()
+		if expired != nil {
+			p.expiry <- expired
+		}
+	}()
 	// A refresh may have atomically replaced the journal before we claimed the member.
 	current, err := os.ReadFile(name)
-	if err != nil || !bytes.Equal(data, current) {
-		return errUnverified
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
+	if !bytes.Equal(data, current) {
+		p.skipBusy(key, e.ReceiptID)
+		return nil
+	}
+	p.mu.RLock()
+	open := p.term > 0
+	p.mu.RUnlock()
+	next, err := api.replayTransition(ctx, term, key, name, journal)
+	if err != nil || next == nil || !open {
+		return err
+	}
+	// Do not leave the queued state for the next scan. A sender that repeats faster than a scan would have
+	// queued another one by then. The first scan does leave it, so that admission opens sooner.
+	_, err = api.replayTransition(ctx, term, key, p.receiptPath(*next), persistenceJournal{persistenceEvent: *next})
+	return err
+}
+
+// replayTransition sends one state to the owner. It returns the queued state when that is now a file of its own.
+func (api *API) replayTransition(ctx context.Context, term int64, key, name string, journal persistenceJournal) (*persistenceEvent, error) {
+	p := api.persistence
+	e := journal.persistenceEvent
 	e.Term = term
+	var refusal error
 	switch e.Operation {
 	case "reserve", "cancel":
 		e.Operation = "cancel"
 	case "commit":
 		reserve := e
 		reserve.Operation = "reserve"
-		if err := p.send(ctx, reserve); err != nil {
-			return err
+		// The owner refuses to repeat a reservation whose end the provider has changed, but accepts its commit.
+		if refusal = p.send(ctx, reserve); errors.Is(refusal, errRefused) {
+			refusal = nil
 		}
 	default:
-		return errUnverified
+		return nil, errUnverified
 	}
-	if err := p.send(ctx, e); err != nil {
-		return err
+	if refusal == nil {
+		refusal = p.send(ctx, e)
 	}
-	if e.Operation == "commit" {
+	if errors.Is(refusal, errUnsettled) {
+		if err := p.send(ctx, persistenceEvent{Operation: "wake", Term: term}); err != nil {
+			return nil, err
+		}
+		return nil, api.keep(key, e.ReceiptID, refusal)
+	}
+	if refusal != nil {
+		if !errors.Is(refusal, errRefused) {
+			return nil, refusal
+		}
+		if final, err := p.refusedForGood(ctx, key, e); err != nil || !final {
+			p.wait(key, e.ReceiptID)
+			return nil, err
+		}
+	} else if e.Operation == "commit" {
 		if err := api.restorePersistence(ctx, e); err != nil {
-			return err
+			return nil, api.keep(key, e.ReceiptID, err)
 		}
 	}
+	delete(p.refusals, e.ReceiptID)
 	if next := journal.Queued; next != nil {
 		if next.Incarnation != e.Incarnation || next.Generation <= e.Generation || next.Operation != "commit" || !managedUUID.MatchString(next.ReceiptID) {
-			return errUnverified
+			return nil, errUnverified
 		}
 		if err := p.journal(*next); err != nil {
-			return err
+			return nil, err
 		}
 		p.debt.Store(true)
+		p.wait(key, next.ReceiptID)
+		p.mu.Lock()
+		if record := p.records[key]; record.ReceiptID == next.ReceiptID {
+			record.original = nil
+			p.records[key] = record
+		}
+		p.mu.Unlock()
 	}
-	if err := os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if refusal != nil {
+		if err := api.setAside(key, name, journal.Operation, e.ReceiptID, refusal); err != nil {
+			return nil, err
+		}
+	} else if err := os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	p.mu.Lock()
+	delete(p.waiting[key], e.ReceiptID)
+	p.mu.Unlock()
+	return journal.Queued, nil
+}
+
+// After a restart only the file knows the later state. Hold the alert until the file is dealt with.
+func (p *nativePersistence) wait(key, receipt string) {
+	p.mu.Lock()
+	p.waitLocked(key, receipt)
+	p.mu.Unlock()
+}
+
+func (p *nativePersistence) waitLocked(key, receipt string) {
+	if p.waiting[key] == nil {
+		p.waiting[key] = map[string]int{}
+	}
+	p.waiting[key][receipt] = p.scans
+}
+
+// endHold releases an alert that waits for no file any longer. It returns an expiry that the caller must
+// repeat after it has released p.mu.
+func (p *nativePersistence) endHold(key string) *alert.Alert {
+	files, held := p.waiting[key]
+	if !held || len(files) > 0 {
+		return nil
+	}
+	delete(p.waiting, key)
+	a := p.expired[key]
+	if a == nil || p.inflight[key] {
+		return nil
+	}
+	delete(p.expired, key)
+	return a
+}
+
+// The owner is available, so a failure of one file leaves only its alert waiting.
+func (api *API) keep(key, receipt string, reason error) error {
+	api.logger.Error("Native persistence handoff file kept for a later scan", "receipt_id", receipt, "reason", reason)
+	api.persistence.skipBusy(key, receipt)
+	return nil
+}
+
+func (p *nativePersistence) skipBusy(key, receipt string) {
+	p.busy[key] = p.scans
+	p.mu.Lock()
+	// While admission is open, memory knows the states of all files that no scan has read.
+	if _, waiting := p.waiting[key]; waiting || p.term == 0 {
+		p.waitLocked(key, receipt)
+	}
+	p.mu.Unlock()
+	p.debt.Store(true)
+}
+
+// A refusal can depend on another file of the same alert that was not replayed yet. It is final
+// when the owner repeats it after a complete scan that skipped no such file, under a current term.
+func (p *nativePersistence) refusedForGood(ctx context.Context, key string, e persistenceEvent) (bool, error) {
+	proven := false
+	if e.Operation == "commit" {
+		// Release the reservation now, another file can wait for it.
+		e.Operation = "cancel"
+		err := p.send(ctx, e)
+		if err != nil && !errors.Is(err, errRefused) && !errors.Is(err, errUnsettled) {
+			return false, err
+		}
+		proven = err == nil
+	}
+	first, seen := p.refusals[e.ReceiptID]
+	skipped, busy := p.busy[key]
+	if !seen || p.scans <= first || busy && skipped >= first {
+		p.refusals[e.ReceiptID] = p.scans
+		// One request at the end of the pass proves the term for all of them.
+		p.unproven = p.unproven || !proven
+		return false, nil
+	}
+	if !proven {
+		if err := p.send(ctx, persistenceEvent{Operation: "wake", Term: e.Term}); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+func (p *nativePersistence) refusedPath(receipt string) string {
+	return filepath.Join(p.dir, "refused", receipt+".json")
+}
+
+func (api *API) setAside(key, name, operation, receipt string, reason error) error {
+	p := api.persistence
+	target := p.refusedPath(receipt)
+	dir := filepath.Dir(target)
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
+	// No sync: after a crash the file is in one of the two directories, and replay sets it aside again.
+	if err := os.Rename(name, target); err != nil {
+		return err
+	}
+	api.logger.Error("Native persistence handoff file set aside", "receipt_id", receipt, "operation", operation, "file", target, "reason", reason)
+	// An unconfirmed record would refuse every later post of this alert.
+	p.mu.Lock()
+	if p.records[key].ReceiptID == receipt {
+		delete(p.records, key)
+		delete(p.verify, key)
+	}
+	p.mu.Unlock()
 	return nil
 }
 
@@ -464,14 +698,14 @@ func (p *nativePersistence) admit(ctx context.Context, a *alert.Alert) (provider
 				return p.begin(ctx, a)
 			}
 		}
-		return provider.PersistenceReceipt{Ready: func() bool {
+		return provider.PersistenceReceipt{Replace: ctx.Value(persistenceReplace{}) != nil, Ready: func() bool {
 			p.mu.RLock()
 			defer p.mu.RUnlock()
 			e, ok := p.records[key]
 			if !ok || direct && (e.Incarnation != restored.Incarnation || e.Resolved != restored.Resolved || !projectionMatches(a, e)) {
 				return false
 			}
-			if e.Fingerprint != fp || !e.StartsAt.Equal(start) || p.inflight[key] {
+			if e.Fingerprint != fp || !e.StartsAt.Equal(start) || p.inflight[key] || p.held(key, e) {
 				return false
 			}
 			return e.ReceiptID == "" || p.term > 0 && e.Term == p.term && e.Operation == "commit" && !e.Persistence.Unknown

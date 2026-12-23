@@ -1,3 +1,27 @@
+## Unreleased — A refused handoff file no longer blocks new alerts (OSC-1653)
+
+- Fixed: after a restart, one leftover `persistence-<receipt>.json` file that the owner refuses stopped the replay, and
+  every new alert was answered with 500 until somebody removed the file. The file is now moved to `refused/` in the storage
+  directory after its second refusal, with an error in the log, and the other files are replayed.
+- Fixed: a leftover file that the owner answers with an error of its own, such as 503, stopped the replay although the
+  owner was available. If the owner accepts another request right after it, the file stays and is tried again, only its
+  alert waits, and the other files are replayed.
+- Fixed: alerts that arrived during the replay could keep admission closed for as long as they kept arriving.
+- Fixed: a leftover file that the owner accepts also stopped the replay when the alert had changed in the meantime, for
+  example when its end time had passed or it had fired again.
+- Fixed: after a restart, a clear that arrived before the leftover files were read could get 200 and be lost. Until then, a
+  clear without a known History receipt now gets 500 like a new firing alert, and the sender repeats it.
+- Fixed: an alert that repeated faster than one scan of the leftover files kept getting 500, and its actions stayed held,
+  although the owner was available again.
+- Fixed: after a short failure of the owner, intake stayed closed until all leftover files had been read again. After the
+  first complete scan of a process, it now opens as soon as the owner answers under the same term.
+- Fixed: an alert whose later state waited in a file stayed refused until the next complete scan ended, also after that
+  state had been delivered. It is now released with its last file, but not before the first complete scan (OSC-1684).
+- Changed: the log line for a stopped replay names the file.
+- Unchanged: while the owner cannot be reached or another process holds the term, all files stay and are tried again.
+- No configuration change. Rollback: settle outstanding receipts first, as before any downgrade. The previous image
+  ignores `refused/`, and a new refused file blocks it again.
+
 ## Unreleased — An escalated alert closes when its source clears it (OSC-1403)
 
 - Fixed: an escalation reaches the receiver itself and moves the alert to the notification group of its new
