@@ -36,7 +36,7 @@ func persistenceFixture(t *testing.T) (*API, *alert.Alert, *time.Time, *[]persis
 	api := &API{persistence: p}
 	p.now = func() time.Time { return now }
 	p.term = 1
-	p.verified = true
+	p.verified, p.recovered = true, true
 	var calls []persistenceEvent
 	p.send = func(_ context.Context, e persistenceEvent) error { calls = append(calls, e); return nil }
 	p.active = &config.PersistenceSet{Revision: 1, Rules: []config.PersistenceRule{
@@ -167,6 +167,7 @@ func TestPersistenceCutoverAC1(t *testing.T) {
 	require.False(t, restored.verified)
 	require.Contains(t, restored.records, identity(a))
 	require.Equal(t, int64(1), restored.active.Revision)
+	restored.recovered = true
 	receipt, err = restored.begin(t.Context(), a)
 	require.NoError(t, err)
 	require.NoError(t, receipt.Complete(a))
@@ -622,9 +623,8 @@ func TestPersistenceOutageRefreshAndClearAC4(t *testing.T) {
 		}
 		return nil
 	}
-	require.ErrorIs(t, api.syncPersistence(t.Context(), 1, 1), errReplayPending)
 	require.NoError(t, api.syncPersistence(t.Context(), 1, 1))
-	require.Equal(t, []bool{false, true}, accepted)
+	require.Equal(t, []bool{false, true}, accepted, "the firing, then its queued clear")
 	require.Equal(t, "commit", p.records[identity(a)].Operation)
 }
 

@@ -305,8 +305,11 @@ func (p *nativePersistence) verifyBindings(ctx context.Context) {
 	p.mu.Lock()
 	verify := make([]persistenceEvent, 0, 32)
 	for key := range p.verify {
-		delete(p.verify, key)
 		e := p.records[key]
+		if p.held(key, e) {
+			continue
+		}
+		delete(p.verify, key)
 		if e.Operation == "commit" && !p.inflight[key] && p.evidence(e) != nil {
 			verify = append(verify, e)
 		}

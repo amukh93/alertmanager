@@ -4,6 +4,10 @@ Native persistence delays selected automatic actions on an original firing.
 The alert remains visible. Existing correlation rules that create a parent
 continue to use their own evaluator.
 
+## VMAlert evaluation frequency
+
+The shared VMAlert notifier accepts fresh updates with less than 30 seconds remaining. For example, a five-second check can refresh a 240-second wait with a series of 20-second updates. The first fresh update after the deadline releases the alert. The receiver preserves the sender’s expiry and records updates that could still be live after the deadline so replaying one after restart cannot release the wait. The dedicated receiver keeps its 30-second minimum.
+
 ## Pairing and activation
 
 An image with `org.oscar.alertmanager.persistence-contract=1` includes the
@@ -65,6 +69,35 @@ reservation requires reconciliation. Check process logs independently of
 held receivers. The native limits are 65,536 tracked episodes and 128 KiB per
 handoff. Keep storage private and provision room for an outage.
 
+The owner can refuse a handoff, for example a repeated clear of an alert that
+it has already closed. Replay continues with the other files and tries the
+refused file again in the next complete scan. A second refusal moves the file
+to `refused/<receipt UUID>.json` in the storage directory. The log line
+`Native persistence handoff file set aside` names the receipt, the operation
+and the reason. These files are not replayed or removed automatically. Keep
+them until the alert they describe has been checked. An unreachable owner or a
+lost ownership term never moves a file.
+
+The owner can also fail on a single handoff, for example with 503 while its
+History cannot take the state. If it accepts another request right after that,
+the file stays in place and every scan tries it again. The log line `Native persistence
+handoff file kept for a later scan` names the receipt. Only this alert waits.
+
+Until the first complete scan, a clear without a known History receipt gets
+500, because its firing can still be at the owner or in a file. The sender
+repeats it.
+
+An alert that repeats while its file waits gets 500, and its newer state is
+queued in that file. Once new alerts are accepted, replay sends the file and
+its queued state together, so a fast sender cannot keep the alert waiting.
+After a restart an alert is released as soon as its last file is dealt with,
+but not before the first complete scan.
+
+New alerts are accepted after the first complete scan, also when files are left
+for a later scan. Only an error from the owner or the disk, or a lost term,
+closes admission again. After an error it opens as soon as the owner answers
+under the same term, without another complete scan.
+
 Keep the whole storage directory, including snapshot retirement logs and
 `renewal-<fingerprint>-<receipt UUID>` files. A renewal extends the end of an
 existing direct alert that acquired a History receipt while startup policy
@@ -90,4 +123,6 @@ separate. Eligibility is the earliest time an action may proceed.
 
 For rollback, stop new enrollment, verify settlement of every outstanding
 receipt and only then downgrade the paired applications. Removing a key or
-deleting files cannot release or reconcile a pending action.
+deleting files cannot release or reconcile a pending action. An image from
+before the `refused/` directory ignores it, and a new refused handoff stops
+its intake again.

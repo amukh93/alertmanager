@@ -519,7 +519,10 @@ func (a *Alerts) SetPersistence(begin provider.PersistenceAdmission, expire func
 	a.admission, a.expire = begin, expire
 }
 
-type persistenceContext struct{}
+type (
+	persistenceContext struct{}
+	persistenceReplace struct{}
+)
 
 // Put adds the given alert to the set.
 func (a *Alerts) Put(ctx context.Context, alerts ...*alert.Alert) error {
@@ -551,6 +554,9 @@ func (a *Alerts) Put(ctx context.Context, alerts ...*alert.Alert) error {
 			memberCtx := ctx
 			if receipt.Accept != nil {
 				memberCtx = context.WithValue(ctx, persistenceContext{}, receipt.Accept)
+			}
+			if receipt.Replace {
+				memberCtx = context.WithValue(memberCtx, persistenceReplace{}, true)
 			}
 			err = a.putLocked(memberCtx, &messages, incoming)
 			targets := a.subscribers()
@@ -598,6 +604,12 @@ func (a *Alerts) putLocked(ctx context.Context, messages *[]*provider.Alert, ale
 		// Check that there's an alert existing within the store before
 		// trying to merge.
 		if old, err := a.alerts.Get(fp); err == nil {
+			// An identical private clear must leave the published source intact.
+			// Replacing it invalidates a concurrent terminal dispatch. Only a
+			// stored explicit clear proves success, never an expired firing.
+			if alrt.RepeatsVMAlertClear(old) {
+				continue
+			}
 			// Ignore explicit clears from disjoint earlier intervals before any side effects.
 			if !alrt.Timeout && alrt.Resolved() && alrt.EndsAt.Before(old.StartsAt) {
 				continue
@@ -608,8 +620,8 @@ func (a *Alerts) putLocked(ctx context.Context, messages *[]*provider.Alert, ale
 			}
 
 			// Merge alerts if there is an overlap in activity range.
-			if (alrt.EndsAt.After(old.StartsAt) && alrt.EndsAt.Before(old.EndsAt)) ||
-				(alrt.StartsAt.After(old.StartsAt) && alrt.StartsAt.Before(old.EndsAt)) {
+			if ctx.Value(persistenceReplace{}) == nil && ((alrt.EndsAt.After(old.StartsAt) && alrt.EndsAt.Before(old.EndsAt)) ||
+				(alrt.StartsAt.After(old.StartsAt) && alrt.StartsAt.Before(old.EndsAt))) {
 				alrt = old.Merge(alrt)
 			}
 		}

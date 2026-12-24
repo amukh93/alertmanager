@@ -223,3 +223,40 @@ func TestObsoleteClearConcurrentPutOrders(t *testing.T) {
 		})
 	}
 }
+
+func TestPrivateVMAlertClearIdentity(t *testing.T) {
+	now := time.Now()
+	cb := &clearCallback{}
+	a := clearProvider(t, cb)
+	send := func(private bool, summary string, start, end time.Duration) *alert.Alert {
+		item := clearInput(now, start, end)
+		if private {
+			item.MarkVMAlertClear()
+		}
+		item.EndTimeSource = alert.EndTimeSourceSender
+		item.Annotations["description"] = model.LabelValue(summary)
+		require.NoError(t, a.Put(t.Context(), item))
+		got, err := a.Get(item.Fingerprint())
+		require.NoError(t, err)
+		return got
+	}
+	// A lease that has since expired is not a previously accepted explicit clear.
+	lease := send(false, "original", -time.Minute, -time.Second)
+	a.callback = oscarRejectStore{}
+	require.Same(t, lease, send(true, "original", -time.Minute, -5*time.Second))
+	a.callback = cb
+	clear := send(true, "original", -time.Minute, -5*time.Second)
+	require.NotSame(t, lease, clear)
+	require.Same(t, clear, send(true, "original", -time.Minute, -5*time.Second))
+	require.NotSame(t, clear, send(true, "original", -time.Minute, -time.Second))
+	require.Equal(t, 3, cb.post)
+	revised := send(true, "changed", -time.Minute, -time.Second)
+	require.NotSame(t, clear, revised)
+	corrected := send(true, "changed", -time.Minute, 0)
+	require.NotSame(t, revised, corrected)
+	public := send(false, "changed", -time.Minute, 0)
+	require.NotSame(t, corrected, public)
+	require.NotSame(t, public, send(true, "changed", -time.Minute, 0))
+	require.False(t, send(false, "next", time.Second, time.Hour).Resolved())
+	require.Equal(t, 8, cb.post)
+}

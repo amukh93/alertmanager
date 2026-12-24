@@ -1,0 +1,86 @@
+[
+  {
+    "time": 1797185012.307202,
+    "blocked": false,
+    "startsAt": "2026-12-13T13:03:32-05:00",
+    "endsAt": "2026-12-13T13:03:36.306021-05:00",
+    "labels": {
+      "alertgroup": "Synthetic",
+      "alertname": "Sample",
+      "instance": "synthetic",
+      "type": "vmalert"
+    }
+  },
+  {
+    "time": 1797185013.3078558,
+    "blocked": false,
+    "startsAt": "2026-12-13T13:03:32-05:00",
+    "endsAt": "2026-12-13T13:03:37.306102-05:00",
+    "labels": {
+      "alertgroup": "Synthetic",
+      "alertname": "Sample",
+      "instance": "synthetic",
+      "type": "vmalert"
+    }
+  },
+  {
+    "time": 1797185014.308054,
+    "blocked": true,
+    "startsAt": "2026-12-13T13:03:32-05:00",
+    "endsAt": "2026-12-13T13:03:38.306118-05:00",
+    "labels": {
+      "alertgroup": "Synthetic",
+      "alertname": "Sample",
+      "instance": "synthetic",
+      "type": "vmalert"
+    }
+  },
+  {
+    "time": 1797185015.3091378,
+    "blocked": true,
+    "startsAt": "2026-12-13T13:03:32-05:00",
+    "endsAt": "2026-12-13T13:03:39.306907-05:00",
+    "labels": {
+      "alertgroup": "Synthetic",
+      "alertname": "Sample",
+      "instance": "synthetic",
+      "type": "vmalert"
+    }
+  },
+  {
+    "time": 1797185016.308492,
+    "blocked": false,
+    "startsAt": "2026-12-13T13:03:32-05:00",
+    "endsAt": "2026-12-13T13:03:40.306316-05:00",
+    "labels": {
+      "alertgroup": "Synthetic",
+      "alertname": "Sample",
+      "instance": "synthetic",
+      "type": "vmalert"
+    }
+  },
+  {
+    "time": 1797185017.307127,
+    "blocked": false,
+    "startsAt": "2026-12-13T13:03:32-05:00",
+    "endsAt": "2026-12-13T13:03:37-05:00",
+    "labels": {
+      "alertgroup": "Synthetic",
+      "alertname": "Sample",
+      "instance": "synthetic",
+      "type": "vmalert"
+    }
+  },
+  {
+    "time": 1797185018.309799,
+    "blocked": false,
+    "startsAt": "2026-12-13T13:03:38-05:00",
+    "endsAt": "2026-12-13T13:03:42.307288-05:00",
+    "labels": {
+      "alertgroup": "Synthetic",
+      "alertname": "Sample",
+      "instance": "synthetic",
+      "type": "vmalert"
+    }
+  }
+]

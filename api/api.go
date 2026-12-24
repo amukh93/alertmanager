@@ -497,3 +497,13 @@ func (api *API) ValidatePersistenceConfig(cfg *config.Config) error {
 	}
 	return api.v2.ValidatePersistenceConfig(cfg)
 }
+
+// QualificationConfig is supplied by a trusted embedded Alertmanager host.
+type QualificationConfig = apiv2.QualificationConfig
+type QualificationRuntime = apiv2.QualificationRuntime
+
+// StartQualification must run before serving requests. Its private handlers
+// are intentionally absent from Register and the public listener.
+func (api *API) StartQualification(ctx context.Context, c QualificationConfig) (*QualificationRuntime, error) {
+	return api.v2.StartQualification(ctx, c)
+}

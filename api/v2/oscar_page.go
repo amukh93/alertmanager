@@ -49,6 +49,7 @@ func (c pageControls) matches(filters []string) bool {
 }
 
 type pageCandidate struct {
+	projected        bool
 	controls         pageControls
 	a                *alert.Alert
 	status           alert.AlertStatus
@@ -210,14 +211,82 @@ func (api *API) oscarAlertsPage(p ops.GetOscarAlertsPageParams, q url.Values, sc
 	timing := api.timing
 	api.mtx.RUnlock()
 	ctx := p.HTTPRequest.Context()
-	iter := api.alerts.GetPending()
+	fold := newOscarCaseFolder()
+	iter, projected, now, err := api.capturePage(ctx, scope, fold)
+	if err != nil {
+		return ops.NewGetOscarAlertsPageInternalServerError().WithPayload("active snapshot unavailable")
+	}
 	defer iter.Close()
 	h := &pageHeap{desc: order == "desc", timeKey: column == "startsAt" || column == "starts_at" || column == "ends_at"}
-	now := time.Now()
+
 	total := 0
-	fold := newOscarCaseFolder()
+
 	severity := fold.String(q.Get("severity"))
 	search := fold.String(q.Get("quick_search"))
+	consider := func(a *alert.Alert, wait *waitProjection) {
+		if (wait == nil && !a.EndsAt.IsZero() && a.EndsAt.Before(now)) || !alertMatchesFilterLabels(&a.Alert, matchers) {
+			return
+		}
+		routes := route.Match(a.Labels)
+		receivers := make([]string, 0, len(routes))
+		for _, r := range routes {
+			receivers = append(receivers, r.RouteOpts.Receiver)
+		}
+		if receiver != nil && !slices.ContainsFunc(receivers, receiver.MatchString) {
+			return
+		}
+		if len(rm) > 0 && !receiversMatchLabels(receivers, rm, labels) {
+			return
+		}
+		status := predictAlertStatus(ctx, statusFn, a)
+		if (!active && status.State == alert.AlertStateActive) || (!silenced && len(status.SilencedBy) > 0) || (!inhibited && len(status.InhibitedBy) > 0) {
+			return
+		}
+		if severity != "" && fold.String(string(a.Labels["severity"])) != severity {
+			return
+		}
+		fp := a.ProviderSource().Fingerprint().String()
+		if search != "" && !strings.Contains(fold.String(string(a.Labels["alertname"])), search) && !strings.Contains(fold.String(string(status.State)), search) && !strings.Contains(fold.String(string(a.Labels["severity"])), search) && !strings.Contains(fold.String(string(a.Annotations["summary"])), search) && !strings.Contains(fold.String(fp), search) {
+			return
+		}
+		if !base.matchesWithFold(a, status, fp, now, fold) || !grid.matchesWithFold(a, status, fp, now, fold) {
+			return
+		}
+		c := pageCandidate{a: a, status: status, receivers: receivers, fingerprint: fp}
+		if wait != nil {
+			c.projected = true
+			c.controls = pageControls{now.UTC(), len(status.SilencedBy) > 0, len(status.InhibitedBy) > 0, wait.unknown, []persistenceAction{wait.pending}}
+		}
+		if len(filters) > 0 {
+			if wait == nil {
+				c.controls = api.pageControls(a, status, now)
+			}
+			if !c.controls.matches(filters) {
+				return
+			}
+		}
+		switch column {
+		case "startsAt", "starts_at":
+			c.instant = a.StartsAt.UTC().Truncate(time.Millisecond)
+		case "ends_at":
+			c.instant = a.EndsAt.UTC().Truncate(time.Millisecond)
+		case "summary":
+			c.key = fold.String(string(a.Annotations["summary"]))
+		case "alert_status":
+			c.key = fold.String(string(status.State))
+		case "fingerprint":
+			c.key = fold.String(fp)
+		default:
+			c.key = fold.String(string(a.Labels[model.LabelName(column)]))
+		}
+		total++
+		if h.Len() < k {
+			heap.Push(h, c)
+		} else if h.better(c, h.rows[0]) {
+			h.rows[0] = c
+			heap.Fix(h, 0)
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -232,69 +301,40 @@ func (api *API) oscarAlertsPage(p ops.GetOscarAlertsPageParams, q url.Values, sc
 			if scope != nil && (item.Data == nil || !scope.matches(item.Data.ProviderSource(), fold)) {
 				continue
 			}
+			if projected != nil {
+				source := item.Data.ProviderSource()
+				if !source.EndsAt.IsZero() && source.EndsAt.Before(now) {
+					continue
+				}
+				if wait, ok := projected[source.Fingerprint()]; ok {
+					if !source.Labels.Equal(wait.a.Labels) {
+						return ops.NewGetOscarAlertsPageInternalServerError().WithPayload("active snapshot unavailable")
+					}
+					// A refire can overlap the previous provider lease. Present
+					// the newest occurrence, preferring the wait during handoff.
+					if !source.StartsAt.After(wait.a.StartsAt) {
+						continue
+					}
+
+				}
+			}
 			a := api.actionView(item.Data)
 			if a == nil {
 				continue
 			}
-			if (!a.EndsAt.IsZero() && a.EndsAt.Before(now)) || !alertMatchesFilterLabels(&a.Alert, matchers) {
-				continue
+			if projected != nil {
+				delete(projected, item.Data.ProviderSource().Fingerprint())
 			}
-			routes := route.Match(a.Labels)
-			receivers := make([]string, 0, len(routes))
-			for _, r := range routes {
-				receivers = append(receivers, r.RouteOpts.Receiver)
-			}
-			if receiver != nil && !slices.ContainsFunc(receivers, receiver.MatchString) {
-				continue
-			}
-			if len(rm) > 0 && !receiversMatchLabels(receivers, rm, labels) {
-				continue
-			}
-			status := predictAlertStatus(ctx, statusFn, a)
-			if (!active && status.State == alert.AlertStateActive) || (!silenced && len(status.SilencedBy) > 0) || (!inhibited && len(status.InhibitedBy) > 0) {
-				continue
-			}
-			if severity != "" && fold.String(string(a.Labels["severity"])) != severity {
-				continue
-			}
-			fp := a.ProviderSource().Fingerprint().String()
-			if search != "" && !strings.Contains(fold.String(string(a.Labels["alertname"])), search) && !strings.Contains(fold.String(string(status.State)), search) && !strings.Contains(fold.String(string(a.Labels["severity"])), search) && !strings.Contains(fold.String(string(a.Annotations["summary"])), search) && !strings.Contains(fold.String(fp), search) {
-				continue
-			}
-			if !base.matchesWithFold(a, status, fp, now, fold) || !grid.matchesWithFold(a, status, fp, now, fold) {
-				continue
-			}
-			c := pageCandidate{a: a, status: status, receivers: receivers, fingerprint: fp}
-			if len(filters) > 0 {
-				c.controls = api.pageControls(a, status, now)
-				if !c.controls.matches(filters) {
-					continue
-				}
-			}
-			switch column {
-			case "startsAt", "starts_at":
-				c.instant = a.StartsAt.UTC().Truncate(time.Millisecond)
-			case "ends_at":
-				c.instant = a.EndsAt.UTC().Truncate(time.Millisecond)
-			case "summary":
-				c.key = fold.String(string(a.Annotations["summary"]))
-			case "alert_status":
-				c.key = fold.String(string(status.State))
-			case "fingerprint":
-				c.key = fold.String(fp)
-			default:
-				c.key = fold.String(string(a.Labels[model.LabelName(column)]))
-			}
-			total++
-			if h.Len() < k {
-				heap.Push(h, c)
-			} else if h.better(c, h.rows[0]) {
-				h.rows[0] = c
-				heap.Fix(h, 0)
-			}
+			consider(a, nil)
 		}
 	}
 done:
+	for _, wait := range projected {
+		if ctx.Err() != nil {
+			break
+		}
+		consider(wait.a, &wait)
+	}
 	if err = ctx.Err(); err != nil {
 		return ops.NewGetOscarAlertsPageInternalServerError().WithPayload(err.Error())
 	}
@@ -311,7 +351,9 @@ done:
 		if scope != nil && (!scope.unrestricted || len(scope.deny) > 0) {
 			visible = make(map[string]bool, len(selected))
 			for _, c := range selected {
-				visible[c.fingerprint] = true
+				if !c.projected {
+					visible[c.fingerprint] = true
+				}
 			}
 		}
 		for _, c := range selected {
@@ -325,7 +367,7 @@ done:
 					}
 				}
 			}
-			if len(filters) == 0 {
+			if len(filters) == 0 && !c.projected {
 				c.controls = api.pageControls(c.a, c.status, now)
 			}
 			e := c.controls
@@ -334,6 +376,8 @@ done:
 				pending[i] = &models.OscarPendingAction{Action: &a.Action, AdmittedAt: new(a.AdmittedAt.Format(time.RFC3339Nano)), EligibleAt: new(a.EligibleAt.Format(time.RFC3339Nano)), Revision: &a.Revision, RuleIds: a.RuleIDs}
 				if visible != nil {
 					pending[i].RuleIds = []string{}
+				} else if scope != nil && scope.qualification && c.projected {
+					pending[i].Episode = a.Episode
 				}
 			}
 			controls[c.fingerprint] = models.OscarDeliveryControls{ServerTime: new(e.ServerTime.Format(time.RFC3339Nano)), Silenced: &e.Silenced, Inhibited: &e.Inhibited, Unknown: &e.Unknown, Pending: pending}
@@ -368,5 +412,8 @@ done:
 	count := int64(total)
 	pages := int64((total + per - 1) / per)
 	version := int64(2)
+	if projected != nil {
+		version = 3
+	}
 	return ops.NewGetOscarAlertsPageOK().WithPayload(&models.OscarAlertPage{DeliveryControlsByFingerprint: controls, ContractVersion: &version, Records: records, TotalRecords: &count, TotalPages: &pages, TimingByFingerprint: timingByFingerprint, SourceSeverityByFingerprint: sourceSeverityByFingerprint})
 }

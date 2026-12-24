@@ -53,6 +53,12 @@ const (
 // fields default to their zero value (which generally matches the kingpin
 // flag default).
 type Options struct {
+	// Qualification enrolls an externally fenced private VMAlert source. Nil
+	// leaves ordinary startup unchanged. Callbacks must honor cancellation
+	// and remain valid until runtime drain, even if Stop times out.
+	Qualification         *api.QualificationConfig
+	QualificationListener *QualificationListener
+
 	ActionOwner                                             api.ActionOwnerConfig
 	ManagedOwnerScheme, ManagedOwnerCA, ManagedOwnerKeyFile string
 	// Storage and lifecycle.

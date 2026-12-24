@@ -24,6 +24,7 @@ type alias OscarPendingAction =
     , ruleIds : List String
     , admittedAt : String
     , eligibleAt : String
+    , episode : Maybe String
     }
 
 
@@ -35,6 +36,7 @@ decoder =
         |> required "rule_ids" (Decode.list Decode.string)
         |> required "admitted_at" Decode.string
         |> required "eligible_at" Decode.string
+        |> optional "episode" (Decode.nullable Decode.string) Nothing
 
 
 encoder : OscarPendingAction -> Encode.Value
@@ -45,4 +47,5 @@ encoder model =
         , ( "rule_ids", Encode.list Encode.string model.ruleIds )
         , ( "admitted_at", Encode.string model.admittedAt )
         , ( "eligible_at", Encode.string model.eligibleAt )
+        , ( "episode", Maybe.withDefault Encode.null (Maybe.map Encode.string model.episode) )
         ]
