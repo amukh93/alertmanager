@@ -408,6 +408,8 @@ func silenceFixtureCohort(t *testing.T, a *App, registry *prometheus.Registry, l
 
 // Run normal setup (including provider replay, owner maintenance, graph dispatch,
 // signed webhook encoding and settlement). Only TCP dialing goes to the fixture.
+func TestAppQualificationCommissioned(t *testing.T) { exerciseCommissionedProvider(t, "qualification") }
+
 func TestOscarActionCommissioningThroughAppAndProvider(t *testing.T) {
 	exerciseCommissionedProvider(t, "firing")
 }
@@ -428,7 +430,8 @@ func TestOscarDirectCohortExcludedSettlementPreservesProviderOutcome(t *testing.
 
 func exerciseCommissionedProvider(t *testing.T, scenario string) {
 	t.Helper()
-	terminalGroup := scenario != "firing"
+	joint := scenario == "qualification"
+	terminalGroup := scenario != "firing" && !joint
 	excludedFailure := strings.HasPrefix(scenario, "direct settlement failure/")
 	rejected := scenario == "direct settlement failure/rejected"
 	shortPermit := scenario == "short individual permit" || excludedFailure
@@ -844,6 +847,10 @@ func exerciseCommissionedProvider(t *testing.T, scenario string) {
 	registry := prometheus.NewRegistry()
 	opts.Registerer = registry
 	opts.ActionOwner.Enabled = true
+	if joint {
+		opts.Qualification = qualificationFixture(t)
+		opts.Qualification.PublisherKey = []byte(strings.Repeat("w", 32))
+	}
 	var provider *mem.Alerts
 	opts.ProbeHandler = func(p *mem.Alerts) http.Handler { provider = p; return http.NotFoundHandler() }
 	require.NoError(t, os.WriteFile(opts.ConfigFile, []byte(strings.Replace(yaml, "send_resolved: true", "send_resolved: false", 1)), 0600))
@@ -884,6 +891,28 @@ func exerciseCommissionedProvider(t *testing.T, scenario string) {
 	require.NoError(t, os.WriteFile(opts.ConfigFile, []byte(yaml), 0600))
 	require.NoError(t, instance.Reload())
 	require.Eventually(t, func() bool { return capability(instance) }, 5*time.Second, 50*time.Millisecond)
+	if joint {
+		h, ok := instance.QualificationHandlers()
+		require.True(t, ok)
+		private := httptest.NewTLSServer(h.Scoped)
+		defer private.Close()
+		now := time.Now().UTC().Truncate(time.Millisecond)
+		sample := model.Alert{Labels: model.LabelSet{"type": "vmalert", "alertgroup": "infra", "alertname": "cpu", "host": "released", "severity": "warning"}, StartsAt: now, EndsAt: now.Add(5 * time.Minute)}
+		post := func() { require.Equal(t, 200, qualificationPost(h.Intake, opts.Qualification.Token, sample)) }
+		post()
+		require.Contains(t, qualificationPage(t, private.Client(), private.URL, opts.Qualification.ReadKey, 200), `"pending"`)
+		time.Sleep(3100 * time.Millisecond)
+		_, err := provider.Get(sample.Fingerprint())
+		require.Error(t, err)
+		require.True(t, capability(instance))
+		sample.EndsAt = sample.EndsAt.Add(time.Minute)
+		post()
+		stored, err := provider.Get(sample.Fingerprint())
+		require.NoError(t, err)
+		require.True(t, stored.StartsAt.Equal(now))
+		next("released", true)
+		return
+	}
 	send("tracked")
 	next("tracked", true)
 	require.Eventually(t, func() bool {

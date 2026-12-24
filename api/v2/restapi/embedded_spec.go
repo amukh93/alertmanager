@@ -2247,6 +2247,10 @@ func init() {
         "eligible_at": {
           "type": "string"
         },
+        "episode": {
+          "description": "Exact admission identifier for authorized early release on the private native page.",
+          "type": "string"
+        },
         "revision": {
           "type": "integer",
           "format": "int64"
@@ -5133,6 +5137,10 @@ func init() {
           "type": "string"
         },
         "eligible_at": {
+          "type": "string"
+        },
+        "episode": {
+          "description": "Exact admission identifier for authorized early release on the private native page.",
           "type": "string"
         },
         "revision": {

@@ -108,6 +108,9 @@ func timingForPageWithStats(rows []pageCandidate, route *dispatch.Route, source 
 	groups := make(map[string]*timingGroup)
 	keys := make([]string, 0)
 	for _, c := range rows {
+		if c.projected {
+			continue
+		}
 		endSource := string(c.a.EndTimeSource)
 		if endSource == "" {
 			endSource = string(alert.EndTimeSourceUnknown)

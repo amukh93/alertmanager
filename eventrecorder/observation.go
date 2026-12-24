@@ -363,3 +363,14 @@ func healthTime(n int64) any {
 	}
 	return time.Unix(0, n).UTC().Format(time.RFC3339Nano)
 }
+
+// UsesObservationKey compares against the credential already loaded for
+// observations, avoiding a second file read during application enrollment.
+func (cfg Config) UsesObservationKey(key string) bool {
+	for _, output := range cfg.WebhookOutputs {
+		if output.observationKey != "" && output.observationKey == key {
+			return true
+		}
+	}
+	return false
+}

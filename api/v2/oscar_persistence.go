@@ -25,6 +25,7 @@ import (
 )
 
 type persistenceAction struct {
+	Episode    string    `json:"episode,omitempty"`
 	Action     string    `json:"action"`
 	AdmittedAt time.Time `json:"admitted_at"`
 	EligibleAt time.Time `json:"eligible_at"`

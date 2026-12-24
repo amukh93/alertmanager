@@ -45,6 +45,9 @@ type OscarPendingAction struct {
 	// Required: true
 	EligibleAt *string `json:"eligible_at"`
 
+	// Exact admission identifier for authorized early release on the private native page.
+	Episode string `json:"episode,omitempty"`
+
 	// revision
 	// Required: true
 	Revision *int64 `json:"revision"`

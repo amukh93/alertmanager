@@ -40,7 +40,13 @@ type PersistenceSet struct {
 }
 
 // Compile validates the complete revision and builds a first-match index.
-func (s *PersistenceSet) Compile() error {
+func (s *PersistenceSet) Compile() error { return s.compile(false) }
+
+// CompileWhole reuses the matcher index for native whole-alert waits.
+// Mixing legacy per-action rules with whole-alert rules is unsupported.
+func (s *PersistenceSet) CompileWhole() error { return s.compile(true) }
+
+func (s *PersistenceSet) compile(whole bool) error {
 	if s.Revision < 0 || s.Rules == nil || len(s.Rules) > ManagedInhibitionMaxRules {
 		return errors.New("invalid persistence revision or rule count")
 	}
@@ -49,7 +55,7 @@ func (s *PersistenceSet) Compile() error {
 	slices.SortFunc(s.Rules, func(a, b PersistenceRule) int { return strings.Compare(a.ID, b.ID) })
 	for i := range s.Rules {
 		r := &s.Rules[i]
-		if uuid.Validate(r.ID) != nil || len(r.ID) != 36 || i > 0 && r.ID == s.Rules[i-1].ID || strings.TrimSpace(r.Name) == "" || len(r.Name) > 256 || r.DurationSeconds < 1 || r.DurationSeconds > 7200 || len(r.Actions) == 0 {
+		if uuid.Validate(r.ID) != nil || len(r.ID) != 36 || i > 0 && r.ID == s.Rules[i-1].ID || strings.TrimSpace(r.Name) == "" || len(r.Name) > 256 || r.DurationSeconds < 1 || r.DurationSeconds > 7200 || (whole && r.Actions != nil) || (!whole && len(r.Actions) == 0) {
 			return errors.New("invalid persistence rule identity, duration or actions")
 		}
 		slices.Sort(r.Actions)
@@ -68,6 +74,12 @@ func (s *PersistenceSet) Compile() error {
 		for j, m := range r.Matchers {
 			if m.Value == "" || len(m.Value) > 1024 || strings.HasPrefix(m.Label, "__") {
 				return errors.New("invalid persistence matcher")
+			}
+			if whole && m.Label == "type" {
+				if !r.compiled[j].Matches("vmalert") {
+					return errors.New("ineligible persistence source")
+				}
+				continue
 			}
 			if m.Label == "severity" {
 				critical = m.Operator == "=" && strings.EqualFold(m.Value, "critical")

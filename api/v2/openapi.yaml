@@ -1231,6 +1231,9 @@ definitions:
         type: string
       eligible_at:
         type: string
+      episode:
+        type: string
+        description: Exact admission identifier for authorized early release on the private native page.
   oscarAlertTiming:
     type: object
     properties:
