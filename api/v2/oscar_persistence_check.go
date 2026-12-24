@@ -74,11 +74,12 @@ func (api *API) checkPersistence(ctx context.Context, q persistenceCheck) (persi
 	p.mu.RLock()
 	e, ok := p.records[key]
 	valid := ok && !p.inflight[key] && p.term == q.Term && e.Term == q.Term && e.Generation == q.Generation && e.Source == q.Source && e.Incarnation == q.Incarnation && e.Fingerprint == q.Fingerprint && e.StartsAt.Equal(q.StartsAt) && e.Persistence.Revision == q.Revision && e.Persistence.Digest == q.Digest
+	held := p.held(key, e)
 	p.mu.RUnlock()
 	if !valid {
 		return result, errStale
 	}
-	if e.Operation != "commit" || e.Persistence.Unknown {
+	if e.Operation != "commit" || e.Persistence.Unknown || held {
 		return result, errUnverified
 	}
 	effective := api.actionView(a)
@@ -99,7 +100,7 @@ func (api *API) checkPersistence(ctx context.Context, q persistenceCheck) (persi
 	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	if p.inflight[key] || p.records[key].ReceiptID != e.ReceiptID || p.term != q.Term {
+	if p.inflight[key] || p.held(key, e) || p.records[key].ReceiptID != e.ReceiptID || p.term != q.Term {
 		return result, errStale
 	}
 	now := p.now()

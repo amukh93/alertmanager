@@ -15,6 +15,8 @@ type PersistenceReceipt struct {
 	Ready    func() bool
 	Accept   func(*alert.Alert) error
 	Complete func(*alert.Alert) error
+	// Replace stores the alert as it is, also when it overlaps an earlier occurrence.
+	Replace bool
 }
 
 // PersistenceAdmission reserves an authenticated episode before provider mutation.

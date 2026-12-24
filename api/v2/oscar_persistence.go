@@ -74,13 +74,19 @@ type nativePersistence struct {
 	nextSweep     time.Time
 	expired       map[string]*alert.Alert
 	ownerRestored bool
+	recovered     bool // Memory knows all states of earlier processes, or the owner has no persistence.
 	replaying     map[string]bool
 	verify        map[string]bool
 	expiry        chan *alert.Alert
 	scan          *os.File
+	scans         int                       // Complete scans.
+	busy          map[string]int            // Alert to the last scan that skipped a file of it.
+	refusals      map[string]int            // Receipt to the scan of its first refusal.
+	unproven      bool                      // A refusal in this pass did not prove the term.
+	waiting       map[string]map[string]int // Alert to the receipts whose files it waits for, each with the last scan that left the file.
 	compatible    func() bool
 	claimed       int64
-	debt          atomic.Bool
+	debt          atomic.Bool // Work is left for a scan that has not started yet.
 	unsynced      atomic.Bool
 
 	broken       bool
@@ -106,7 +112,7 @@ func newPersistence(dir string) *nativePersistence {
 	_ = empty.Compile()
 	return &nativePersistence{
 		active: empty, runtime: uuid.NewString(), dir: dir, now: time.Now,
-		replaying: map[string]bool{}, records: map[string]persistenceEvent{}, inflight: map[string]bool{},
+		replaying: map[string]bool{}, refusals: map[string]int{}, busy: map[string]int{}, waiting: map[string]map[string]int{}, records: map[string]persistenceEvent{}, inflight: map[string]bool{},
 		newKeys: map[string]bool{}, preparing: map[string]persistenceEvent{}, verify: map[string]bool{}, expired: map[string]*alert.Alert{}, expiry: make(chan *alert.Alert, 65536), wake: make(chan struct{}, 1),
 	}
 }
@@ -167,6 +173,10 @@ func (api *API) persistenceControls(a *alert.Alert, now time.Time) ([]persistenc
 var (
 	errUnverified = errors.New("persistence authority unavailable")
 	errStale      = errors.New("stale persistence transition")
+	// The owner answered and refused the request. It answers a stale term the same way.
+	errRefused = errors.New("refused by owner")
+	// The owner answered with another failure. An accepted wake tells if it concerns only this request.
+	errUnsettled = errors.New("not settled by owner")
 )
 
 // Existing firing identities never wait for publication IO. A new or
@@ -215,6 +225,14 @@ func (p *nativePersistence) prepareLocked(a *alert.Alert, expected string, now t
 	}
 	managed := a.ManagedMember.Episode != ""
 	resolved := a.ResolvedAt(now) || a.ManagedOperationKind == "clear"
+	if p.held(key, old) {
+		return persistenceEvent{}, errUnverified
+	}
+	// The firing of this clear can still be at the owner or in a file. Accepted now, the clear would be lost.
+	// A stored miss proves nothing, a later occurrence can have replaced it.
+	if old.ReceiptID == "" && resolved && !p.recovered {
+		return persistenceEvent{}, errUnverified
+	}
 	if expected != "" && expected != old.ReceiptID {
 		return persistenceEvent{}, errStale
 	}
@@ -508,11 +526,18 @@ func (p *nativePersistence) beginTransition(ctx context.Context, a *alert.Alert,
 	return receipt, nil
 }
 
+// held reports whether a file with a state that memory does not know is still waiting. An unconfirmed
+// record knows its file. Caller holds p.mu.
+func (p *nativePersistence) held(key string, e persistenceEvent) bool {
+	_, waiting := p.waiting[key]
+	return waiting && (e.Operation == "commit" || e.ReceiptID == "")
+}
+
 func (p *nativePersistence) guard(key, incarnation string, resolved bool) func() bool {
 	return func() bool {
 		p.mu.RLock()
 		defer p.mu.RUnlock()
 		e := p.records[key]
-		return p.term != 0 && p.term == e.Term && !p.inflight[key] && e.Operation == "commit" && e.Incarnation == incarnation && e.Resolved == resolved && !e.Persistence.Unknown
+		return p.term != 0 && p.term == e.Term && !p.inflight[key] && !p.held(key, e) && e.Operation == "commit" && e.Incarnation == incarnation && e.Resolved == resolved && !e.Persistence.Unknown
 	}
 }

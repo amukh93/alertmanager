@@ -93,6 +93,12 @@ func (c *managedClient) call(ctx context.Context, action string, body any, resul
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, (160<<10)+1))
+	if err == nil && (resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusUnprocessableEntity) {
+		return fmt.Errorf("managed %s %w (HTTP %d)", action, errRefused, resp.StatusCode)
+	}
+	if err == nil && resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("managed %s %w (HTTP %d)", action, errUnsettled, resp.StatusCode)
+	}
 	if err != nil || len(raw) > 160<<10 || resp.StatusCode != 200 {
 		return fmt.Errorf("managed %s unavailable (HTTP %d)", action, resp.StatusCode)
 	}
@@ -732,6 +738,9 @@ func (o *managedOwner) maintain() {
 			Rows, Capacity int
 		}
 		err := o.client.call(ctx, "capability", map[string]any{}, &capability)
+		if err != nil {
+			capability.Version = -1 // Unknown. An owner without persistence sends none.
+		}
 		compatible := err == nil && capability.Contract == managedContract && capability.Capacity == maxManagedRows && capability.Rows <= maxManagedRows
 		healthy := compatible
 		if api := o.persistence.Load(); api != nil {

@@ -519,7 +519,10 @@ func (a *Alerts) SetPersistence(begin provider.PersistenceAdmission, expire func
 	a.admission, a.expire = begin, expire
 }
 
-type persistenceContext struct{}
+type (
+	persistenceContext struct{}
+	persistenceReplace struct{}
+)
 
 // Put adds the given alert to the set.
 func (a *Alerts) Put(ctx context.Context, alerts ...*alert.Alert) error {
@@ -551,6 +554,9 @@ func (a *Alerts) Put(ctx context.Context, alerts ...*alert.Alert) error {
 			memberCtx := ctx
 			if receipt.Accept != nil {
 				memberCtx = context.WithValue(ctx, persistenceContext{}, receipt.Accept)
+			}
+			if receipt.Replace {
+				memberCtx = context.WithValue(memberCtx, persistenceReplace{}, true)
 			}
 			err = a.putLocked(memberCtx, &messages, incoming)
 			targets := a.subscribers()
@@ -611,8 +617,8 @@ func (a *Alerts) putLocked(ctx context.Context, messages *[]*provider.Alert, ale
 			existing = true
 
 			// Merge alerts if there is an overlap in activity range.
-			if (alrt.EndsAt.After(old.StartsAt) && alrt.EndsAt.Before(old.EndsAt)) ||
-				(alrt.StartsAt.After(old.StartsAt) && alrt.StartsAt.Before(old.EndsAt)) {
+			if ctx.Value(persistenceReplace{}) == nil && ((alrt.EndsAt.After(old.StartsAt) && alrt.EndsAt.Before(old.EndsAt)) ||
+				(alrt.StartsAt.After(old.StartsAt) && alrt.StartsAt.Before(old.EndsAt))) {
 				alrt = old.Merge(alrt)
 			}
 		}
