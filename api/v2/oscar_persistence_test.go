@@ -1109,3 +1109,66 @@ func TestWebhookOrderReservedAnnotationAC3(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, stored.Annotations, model.LabelName("__oscar_webhook_order_v1"))
 }
+
+// OSC-1807 AC-4. A request may acquire the provider lock after a later request.
+func TestWebhookOrderRefire(t *testing.T) {
+	for _, held := range []bool{false, true} {
+		t.Run(fmt.Sprintf("held=%t", held), func(t *testing.T) {
+			api, a, now, calls := persistenceFixture(t)
+			store, err := mem.NewAlerts(t.Context(), time.Hour, 0, nil, promslog.NewNopLogger(), eventrecorder.NopRecorder(), prometheus.NewRegistry(), nil)
+			require.NoError(t, err)
+			defer store.Close()
+			if held {
+				store.EnableManaged()
+				store.SetPersistence(api.persistence.admit, func(*alert.Alert) {})
+			}
+			base := now.Add(-time.Hour).Truncate(time.Second)
+			event := func(kind byte, received, sent int) *alert.Alert {
+				x := *a
+				x.StartsAt = base.Add(time.Duration(received) * time.Second)
+				x.UpdatedAt = x.StartsAt
+				if kind == 'c' {
+					x.EndsAt = x.StartsAt
+				}
+				x.Annotations = model.LabelSet{"__oscar_webhook_order_v1": model.LabelValue(fmt.Sprintf("v1:%064x:%c:%d", 1, kind, base.Add(time.Duration(sent)*time.Second).UnixMicro()))}
+				return &x
+			}
+			require.NoError(t, store.Put(t.Context(), event('f', 0, 120)))
+			ready, release := make(chan struct{}), make(chan struct{})
+			result := make(chan error, 1)
+			second := event('f', 60, 180)
+			go func() {
+				close(ready)
+				<-release
+				result <- store.Put(t.Context(), second)
+			}()
+			<-ready
+			err = store.Put(t.Context(), event('c', 90, 150))
+			close(release)
+			require.NoError(t, <-result)
+			require.NoError(t, err)
+			got, err := store.Get(a.Fingerprint())
+			require.NoError(t, err)
+			require.False(t, got.Resolved())
+			require.True(t, got.StartsAt.Equal(second.StartsAt))
+			require.Equal(t, second.Annotations, got.Annotations)
+			if held {
+				last := (*calls)[len(*calls)-1]
+				require.False(t, last.Resolved)
+				require.True(t, last.Alert.StartsAt.Equal(second.StartsAt))
+				require.Equal(t, got.Alert, last.Alert)
+			}
+			require.NoError(t, store.Put(t.Context(), event('c', 100, 210)))
+			_, events := store.SlurpAndSubscribe("order")
+			defer events.Close()
+			count := len(*calls)
+			require.NoError(t, store.Put(t.Context(), event('c', 110, 150), second))
+			require.Empty(t, events.Next())
+			require.Len(t, *calls, count)
+			got, err = store.Get(a.Fingerprint())
+			require.NoError(t, err)
+			require.True(t, got.Resolved())
+			require.Equal(t, event('c', 100, 210).Annotations, got.Annotations)
+		})
+	}
+}

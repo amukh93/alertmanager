@@ -70,7 +70,15 @@ func OrderedWebhook(old *model.Alert, incoming *Alert, now time.Time) (replaceme
 		return nil, false
 	}
 	if prev.kind == 'c' || prev.kind == 'r' {
-		return nil, prev == next || prev.kind == 'c' && next.kind == 'f' && next.micros < prev.micros
+		if prev == next || prev.kind == 'c' && (next.kind == 'c' || next.kind == 'f') && next.micros < prev.micros {
+			return nil, true
+		}
+		// A later firing is a new episode even if delivery overlapped the
+		// previous clear. Merging by UpdatedAt could keep it resolved.
+		if prev.kind == 'c' && next.kind == 'f' && next.micros > prev.micros && !incoming.ResolvedAt(now) {
+			return incoming, false
+		}
+		return nil, false
 	}
 	if old.ResolvedAt(now) {
 		return nil, false
