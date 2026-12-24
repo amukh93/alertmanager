@@ -1003,3 +1003,109 @@ func TestPersistenceManagedTerminalRetirementAC2(t *testing.T) {
 	require.True(t, (*calls)[3].Resolved)
 	require.Empty(t, p.records)
 }
+
+// OSC-1807 AC-1/2/4. The sender clock leads the receiver by two minutes.
+func TestWebhookOrder(t *testing.T) {
+	for _, mode := range []string{"ordinary", "held", "restored"} {
+		held := mode != "ordinary"
+		for _, pair := range []string{"fc", "fr", "uc", "ur"} {
+			t.Run(mode+"/"+pair, func(t *testing.T) {
+				api, a, now, calls := persistenceFixture(t)
+				store, err := mem.NewAlerts(t.Context(), time.Hour, 0, nil, promslog.NewNopLogger(), eventrecorder.NopRecorder(), prometheus.NewRegistry(), nil)
+				require.NoError(t, err)
+				defer store.Close()
+				if held {
+					store.EnableManaged()
+					store.SetPersistence(api.persistence.admit, func(*alert.Alert) {})
+				}
+				base := now.Add(-2 * time.Hour).Truncate(time.Second)
+				event := func(kind byte, received, stamp int) *alert.Alert {
+					x := *a
+					x.StartsAt = base.Add(time.Duration(received) * time.Second)
+					if kind == 'c' || kind == 'r' {
+						x.EndsAt = x.StartsAt
+					}
+					x.Annotations = model.LabelSet{"__oscar_webhook_order_v1": model.LabelValue(fmt.Sprintf("v1:%064x:%c:%d", 1, kind, base.Add(time.Duration(stamp)*time.Second).UnixMicro()))}
+					return &x
+				}
+				first := 0
+				if pair[0] == 'f' {
+					first = 120
+				}
+				firing := event(pair[0], 0, first)
+				require.NoError(t, store.Put(t.Context(), firing))
+				if pair[0] == 'f' {
+					require.NoError(t, store.Put(t.Context(), event('f', 60, 180)))
+				}
+				if mode == "restored" {
+					data, err := json.Marshal((*calls)[len(*calls)-1])
+					require.NoError(t, err)
+					var snapshot persistenceEvent
+					require.NoError(t, json.Unmarshal(data, &snapshot))
+					api, _, _, calls = persistenceFixture(t)
+					store, err = mem.NewAlerts(t.Context(), time.Hour, 0, nil, promslog.NewNopLogger(), eventrecorder.NopRecorder(), prometheus.NewRegistry(), nil)
+					require.NoError(t, err)
+					defer store.Close()
+					store.EnableManaged()
+					store.SetPersistence(api.persistence.admit, func(*alert.Alert) {})
+					api.alerts = store
+					api.persistence.current = store.Get
+					require.NoError(t, api.restorePersistence(t.Context(), snapshot))
+				}
+				if pair[0] == 'f' {
+					count := len(*calls)
+					require.NoError(t, store.Put(t.Context(), event('c', 90, 150)))
+					// The same old OK after the receiver clock has caught up.
+					require.NoError(t, store.Put(t.Context(), event('c', 150, 150)))
+					require.Len(t, *calls, count)
+					got, err := store.Get(a.Fingerprint())
+					require.NoError(t, err)
+					require.False(t, got.Resolved())
+				}
+				last := 90
+				if pair[1] == 'c' {
+					last = 210
+				}
+				clear := event(pair[1], 90, last)
+				clear.UpdatedAt = now.Add(-time.Second)
+				require.NoError(t, store.Put(t.Context(), clear))
+				got, err := store.Get(a.Fingerprint())
+				require.NoError(t, err)
+				require.Equal(t, base, got.StartsAt)
+				require.Equal(t, clear.EndsAt, got.EndsAt)
+				require.NotEqual(t, base, clear.StartsAt)
+				if held {
+					require.True(t, (*calls)[len(*calls)-1].Resolved)
+				}
+				count := len(*calls)
+				require.NoError(t, store.Put(t.Context(), clear))
+				require.Len(t, *calls, count)
+			})
+		}
+	}
+}
+
+func TestWebhookOrderReservedAnnotationAC3(t *testing.T) {
+	store, err := mem.NewAlerts(t.Context(), time.Hour, 0, nil, promslog.NewNopLogger(), eventrecorder.NopRecorder(), prometheus.NewRegistry(), nil)
+	require.NoError(t, err)
+	defer store.Close()
+	api, err := NewAPI(store, nil, nil, nil, promslog.NewNopLogger(), prometheus.NewRegistry())
+	require.NoError(t, err)
+	cfg, err := config.Load("route:\n  receiver: team\nreceivers:\n- name: team\n")
+	require.NoError(t, err)
+	api.Update(cfg, nil)
+	key := bytes.Repeat([]byte("w"), 32)
+	api.InstallConversionAdmission(map[string][]byte{"webhook-order/v1": key})
+	body := []byte(`[{"labels":{"alertname":"example"},"annotations":{"__oscar_webhook_order_v1":"bad"}}]`)
+	signed := httptest.NewRecorder()
+	api.Handler.ServeHTTP(signed, conversionRequest(body, "webhook-order", key))
+	require.Equal(t, http.StatusBadRequest, signed.Code)
+	req := httptest.NewRequest(http.MethodPost, "/api/v2/alerts", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	plain := httptest.NewRecorder()
+	api.Handler.ServeHTTP(plain, req)
+	require.Equal(t, http.StatusOK, plain.Code)
+	stored, err := store.Get(model.LabelSet{"alertname": "example"}.Fingerprint())
+	require.NoError(t, err)
+	require.NotContains(t, stored.Annotations, model.LabelName("__oscar_webhook_order_v1"))
+}

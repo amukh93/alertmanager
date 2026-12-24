@@ -427,6 +427,31 @@ func (api *API) postAlertsHandler(params alert_ops.PostAlertsParams) middleware.
 // postNativeAlerts is the common path after decoding. Direct VMAlert samples
 // have no conversion actor and use the same sanitization and provider as POST.
 func (api *API) postNativeAlerts(ctx context.Context, span trace.Span, logger *slog.Logger, alerts []prometheus_model.Alert, actor string, privateVM bool) middleware.Responder {
+	if actor == "webhook-order" {
+		seen := false
+		now := time.Now()
+		for i := range alerts {
+			a := &alerts[i]
+			for _, key := range []prometheus_model.LabelName{managedAnnotation, conversionAnnotation, "__oscar_fingerprint_conversion_resolution"} {
+				if _, found := a.Annotations[key]; found {
+					return alert_ops.NewPostAlertsBadRequest().WithPayload("incompatible webhook proof")
+				}
+			}
+			if _, ok := a.Annotations[alert.WebhookOrder]; ok {
+				if !alert.ValidWebhookOrder(a, now) {
+					return alert_ops.NewPostAlertsBadRequest().WithPayload("invalid webhook order")
+				}
+				seen = true
+			}
+		}
+		if !seen {
+			return alert_ops.NewPostAlertsBadRequest().WithPayload("missing webhook order")
+		}
+	} else {
+		for i := range alerts {
+			delete(alerts[i].Annotations, alert.WebhookOrder)
+		}
+	}
 	var managedProof string
 	for i := range alerts {
 		delete(alerts[i].Labels, "__oscar_managed_native")

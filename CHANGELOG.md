@@ -1,3 +1,8 @@
+## Unreleased — Preserve webhook order when clocks differ (OSC-1807)
+
+- Opted-in profiles keep original sender times for ordering even when display times are capped at receipt. An old clear can no longer close a newer active alarm with matching sender evidence.
+- Deploy the native OSC-1807 image with the OSC-1575 Compose and receiver changes before enabling these mappings. Older native images reject the new ingress binding. No database migration is required.
+
 ## Unreleased — A refused handoff file no longer blocks new alerts (OSC-1653)
 
 - Fixed: after a restart, one leftover `persistence-<receipt>.json` file that the owner refuses stopped the replay, and
