@@ -239,6 +239,26 @@ func TestPersistenceAdmittedRepeatIsLeftAsBefore(t *testing.T) {
 	require.Equal(t, time.Duration(0), stored.AutoResolveAfter)
 }
 
+// A restore that replaces the stored occurrence keeps its journaled end, even when it is an unstamped repeat.
+func TestReplacingRestoreKeepsItsExactEnd(t *testing.T) {
+	alerts := storeOf(t)
+	start := time.Now().Add(-time.Minute).Truncate(time.Second)
+	put(t, alerts, post(start, start, start.Add(24*time.Hour), model.LabelSet{AutoResolveAnnotation: "24h"}))
+	at := start.Add(30 * time.Second)
+	restored := post(at, at, time.Time{}, nil)
+	end := restored.EndsAt
+	ctx := context.WithValue(context.Background(), persistenceReplace{}, true)
+	alerts.mtx.Lock()
+	var messages []*provider.Alert
+	err := alerts.putLocked(ctx, &messages, restored)
+	alerts.mtx.Unlock()
+	require.NoError(t, err)
+	stored, err := alerts.Get(restored.Fingerprint())
+	require.NoError(t, err)
+	require.Equal(t, end, stored.EndsAt)
+	require.Equal(t, time.Duration(0), stored.AutoResolveAfter)
+}
+
 // Code review r1 F3: a stored later sender end still wins over the inherited clock (26.4.6 result).
 func TestStoredLaterSenderEndStillWins(t *testing.T) {
 	alerts := storeOf(t)

@@ -615,7 +615,8 @@ func (a *Alerts) putLocked(ctx context.Context, messages *[]*provider.Alert, ale
 				continue
 			}
 			existing = true
-			if ctx.Value(persistenceContext{}) == nil {
+			// A replacing restore must store the journaled end exactly.
+			if ctx.Value(persistenceContext{}) == nil && ctx.Value(persistenceReplace{}) == nil {
 				keepAutoResolveClock(old, alrt)
 			}
 
