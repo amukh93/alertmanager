@@ -114,7 +114,7 @@ func TestOperatorPermitOrdinary(t *testing.T) {
 			a := VMAlert{StartsAt: now, EndsAt: now.Add(time.Minute)}
 			k := Key{"site", "vm", strings.Repeat("a", 64)}
 			observe := func() {
-				_, err := s.observeVMAlertAt(k, vmSource, a, policy(), now, nil, true)
+				_, err := s.observeVMAlertAt(k, vmSource, a, policy(), now, nil, new(skippedEnds))
 				require.NoError(t, err)
 			}
 			observe()
@@ -143,7 +143,7 @@ func TestOperatorPermitOrdinary(t *testing.T) {
 				require.NoError(t, s.Advance(now))
 			}
 			a.EndsAt = now.Add(2 * time.Minute)
-			state, err := s.observeVMAlertAt(k, vmSource, a, policy(), now, nil, true)
+			state, err := s.observeVMAlertAt(k, vmSource, a, policy(), now, nil, new(skippedEnds))
 			require.NoError(t, err)
 			if mode == "expire" {
 				require.Equal(t, Pending, state)

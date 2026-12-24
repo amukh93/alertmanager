@@ -27,7 +27,7 @@ type mark struct {
 }
 
 // renew runs under the store lock. Only durable transitions use the writer.
-func (s *Store) renew(e Event, hash [32]byte, now time.Time) (State, error) {
+func (s *Store) renew(e Event, hash [32]byte, now time.Time, ordinaryRelease bool) (State, error) {
 	if e.Clear {
 		return "", nil
 	}
@@ -68,6 +68,11 @@ func (s *Store) renew(e Event, hash [32]byte, now time.Time) (State, error) {
 		if now.Before(r.FirstSeen) || !now.Before(r.Deadline) || !now.Before(r.ValidUntil) || e.Critical && r.FirstSeen.Add(time.Duration(r.Policy.CriticalSeconds)*time.Second).Before(r.Deadline) {
 			return "", nil
 		}
+		// Only a refresh still valid after the deadline can replay as
+		// a release following restart. Flush these before acknowledging.
+		if ordinaryRelease && e.ValidUntil.After(r.Deadline) && e.Sequence > r.Sequence {
+			r.checkpoint = true
+		}
 		r.Event = e
 		r.Hash = hash
 		s.hot[r.Key] = r
@@ -85,4 +90,37 @@ func (s *Store) renew(e Event, hash [32]byte, now time.Time) (State, error) {
 		return "", nil
 	}
 	return r.State, nil
+}
+
+// checkpointRefreshes commits overlapping VMAlert renewals once per HTTP batch.
+// A renewal changes only the row payload. Ownership, counters and timers stay
+// unchanged. Failed commits leave the flags set for the sender's retry.
+func (s *Store) checkpointRefreshes(batch []sample) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var dirty []Key
+	for _, item := range batch {
+		if s.hot[item.key].checkpoint {
+			dirty = append(dirty, item.key)
+		}
+	}
+	if len(dirty) == 0 {
+		return nil
+	}
+	if err := s.db.Update(func(tx *bolt.Tx) error {
+		for _, key := range dirty {
+			if err := put(tx.Bucket(rows), key.bytes(), s.hot[key]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, key := range dirty {
+		row := s.hot[key]
+		row.checkpoint = false
+		s.hot[key] = row
+	}
+	return nil
 }

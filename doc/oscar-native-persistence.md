@@ -4,6 +4,10 @@ Native persistence delays selected automatic actions on an original firing.
 The alert remains visible. Existing correlation rules that create a parent
 continue to use their own evaluator.
 
+## VMAlert evaluation frequency
+
+The shared VMAlert notifier accepts fresh updates with less than 30 seconds remaining. For example, a five-second check can refresh a 240-second wait with a series of 20-second updates. The first fresh update after the deadline releases the alert. The receiver preserves the sender’s expiry and records updates that could still be live after the deadline so replaying one after restart cannot release the wait. The dedicated receiver keeps its 30-second minimum.
+
 ## Pairing and activation
 
 An image with `org.oscar.alertmanager.persistence-contract=1` includes the

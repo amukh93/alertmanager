@@ -28,7 +28,7 @@ func TestPairedPermit(t *testing.T) {
 	store := r.receiver.store
 	key := Key{"site", "vm", fmt.Sprintf("%064x", 1)}
 	a := VMAlert{StartsAt: now, EndsAt: now.Add(time.Minute)}
-	state, err := store.observeVMAlertAt(key, vmSource, a, policy(), now, nil, true)
+	state, err := store.observeVMAlertAt(key, vmSource, a, policy(), now, nil, new(skippedEnds))
 	require.NoError(t, err)
 	require.Equal(t, Pending, state)
 	cmd := exec.CommandContext(t.Context(), python, "-c", `
@@ -49,7 +49,7 @@ asyncio.run(run())
 	require.NoError(t, err, string(out))
 	require.True(t, store.rows(t)[0].Permit)
 	a.EndsAt = now.Add(2 * time.Minute)
-	state, err = store.observeVMAlertAt(key, vmSource, a, policy(), now.Add(time.Second), nil, true)
+	state, err = store.observeVMAlertAt(key, vmSource, a, policy(), now.Add(time.Second), nil, new(skippedEnds))
 	require.NoError(t, err)
 	require.Equal(t, Immediate, state)
 	require.Empty(t, store.deliveries(t))

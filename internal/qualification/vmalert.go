@@ -6,6 +6,7 @@ package qualification
 import (
 	"errors"
 	"math"
+	"slices"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -28,10 +29,10 @@ type VMAlert struct {
 // original policy for a bound occurrence and the current policy on a new start.
 // The lease end orders refreshes. It is not evidence of a future firing.
 func (s *Store) ObserveVMAlert(key Key, source Source, a VMAlert, p Policy, now time.Time) (State, error) {
-	return s.observeVMAlertAt(key, source, a, p, now, nil, false)
+	return s.observeVMAlertAt(key, source, a, p, now, nil, nil)
 }
 
-func (s *Store) observeVMAlertAt(key Key, source Source, a VMAlert, p Policy, now time.Time, clock func() time.Time, ordinaryRelease bool) (State, error) {
+func (s *Store) observeVMAlertAt(key Key, source Source, a VMAlert, p Policy, now time.Time, clock func() time.Time, handoff *skippedEnds) (State, error) {
 	if !source.VerifiedScrape || source.Type != "vmalert" {
 		return Immediate, nil
 	}
@@ -44,11 +45,6 @@ func (s *Store) observeVMAlertAt(key Key, source Source, a VMAlert, p Policy, no
 		}
 		p = Policy{Owner: Pending, bypassVM: true}
 	}
-	// Only new or retained waits require a minimum lease. Ordinary
-	// deliveries already bypassed above still use receiver replay protection.
-	if ordinaryRelease && shortWaitValidity(a.EndsAt, now) {
-		return "", ErrConflict
-	}
 	if a.StartsAt.Unix() <= 0 || a.StartsAt.Year() > 2200 || a.StartsAt.After(now) || a.EndsAt.Before(a.StartsAt) || a.EndsAt.Year() > 2200 {
 		return "", ErrInvalid
 	}
@@ -59,7 +55,7 @@ func (s *Store) observeVMAlertAt(key Key, source Source, a VMAlert, p Policy, no
 		e.Sequence = math.MaxUint64
 	}
 
-	return s.observeAt(e, p, now, clock, ordinaryRelease)
+	return s.observeAt(e, p, now, clock, handoff)
 }
 
 // A zero hint means active. Terminal hints protect only their own and older
@@ -120,7 +116,7 @@ func (s *Store) observeVM(tx *bolt.Tx, r *Row, e Event, p Policy, now time.Time,
 	// For an accepted occurrence the direct sender must never retry an
 	// expired raise. A real clear can coincide with any earlier lease end.
 	// Dropping it on timestamp equality would strand the accepted episode.
-	if r.State != Accepted && e.Clear && (e.ValidUntil.Equal(r.ValidUntil) || uint64(e.ValidUntil.UnixNano()) == r.Watermark) {
+	if r.State != Accepted && e.Clear && (r.SkippedEnds.contains(e.ValidUntil) || e.ValidUntil.Equal(r.ValidUntil) || uint64(e.ValidUntil.UnixNano()) == r.Watermark) {
 		return ErrStale
 	}
 	if r.State == Discarded && r.Expired {
@@ -193,4 +189,45 @@ func (s *Store) observeVM(tx *bolt.Tx, r *Row, e Event, p Policy, now time.Time,
 		return enqueue(tx, r, now, nil)
 	}
 	return nil
+}
+
+// Keep exact ends, since a real clear may be between two retries. Bound
+// memory even for a misbehaving source. A two-hour wait plus verification
+// at five-second cadence has fewer than 1,500 observations.
+type skippedEnds []int64
+
+func (ends skippedEnds) contains(end time.Time) bool {
+	return slices.Contains(ends, end.UnixNano())
+}
+
+func (ends skippedEnds) add(end time.Time) skippedEnds {
+	if ends.contains(end) {
+		return ends
+	}
+	if len(ends) >= 2048 {
+		ends = ends[1:]
+	}
+	return append(slices.Clip(ends), end.UnixNano())
+}
+
+// Remember a queued firing's end before acknowledging it. A retry of the
+// same batch after expiry would otherwise look like a source clear.
+func (s *Store) rememberExpired(key Key, a VMAlert) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.vmBound.Load(key); !ok {
+		return errExpiredInQueue
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		row, err := s.load(tx, key)
+		if err != nil {
+			return err
+		}
+		if (!waiting(row.State) && !row.Expired) || !row.StartsAt.Equal(a.StartsAt) {
+			return errExpiredInQueue
+		}
+		next := row
+		next.SkippedEnds = row.SkippedEnds.add(a.EndsAt)
+		return s.save(tx, row, next)
+	})
 }

@@ -50,6 +50,8 @@ func newReceiver(store *Store, scope, producer, group, token string, submit Subm
 	return &Receiver{store: store, scope: scope, producer: producer, group: group, credential: sha256.Sum256([]byte("Bearer " + token)), submit: submit, now: time.Now, ordinary: make(map[Key]*ordinaryStart), capacity: admissionLimit}, nil
 }
 
+var errExpiredInQueue = errors.New("firing expired while queued")
+
 type sample struct {
 	alert model.Alert
 	key   Key
@@ -191,16 +193,31 @@ func (r *Receiver) serve(w http.ResponseWriter, req *http.Request, shared bool) 
 			}
 			continue
 		}
-		if err := r.receive(req.Context(), item, now); err != nil {
+		err := r.receive(req.Context(), item, now)
+		if shared && errors.Is(err, errExpiredInQueue) {
+			// Route the retry evidence to the current owner. The store may
+			// have already transferred this start without submitting a raise.
+			old := r.lookup(item.key, now)
+			if old != nil && old.start.Equal(item.vm.StartsAt) && !old.submitted && !old.cleared {
+				old.skipped = old.skipped.add(item.vm.EndsAt)
+				err = nil
+			} else {
+				err = r.store.rememberExpired(item.key, item.vm)
+			}
+		}
+		if err != nil {
 			status = http.StatusServiceUnavailable
 		}
+	}
+	if r.store.checkpointRefreshes(batch) != nil {
+		status = http.StatusServiceUnavailable
 	}
 	w.WriteHeader(status)
 }
 
 func (r *Receiver) receive(ctx context.Context, item sample, now time.Time) error {
 	if item.vm.EndsAt.After(now) && !item.vm.EndsAt.After(r.now()) {
-		return ErrStale
+		return errExpiredInQueue
 	}
 	source := Source{Type: "vmalert", VerifiedScrape: true}
 	a := item.vm
@@ -235,7 +252,8 @@ func (r *Receiver) receive(ctx context.Context, item sample, now time.Time) erro
 	if current.enabled && (a.StartsAt.After(current.since) || bound && (hint.(time.Time).IsZero() || a.StartsAt.Equal(hint.(time.Time)))) {
 		p = current.rules.Select(source, item.alert.Labels)
 	}
-	state, err := r.store.observeVMAlertAt(item.key, source, a, p, now, r.now, true)
+	var skipped skippedEnds
+	state, err := r.store.observeVMAlertAt(item.key, source, a, p, now, r.now, &skipped)
 	if errors.Is(err, ErrStale) {
 		return nil
 	}
@@ -247,7 +265,9 @@ func (r *Receiver) receive(ctx context.Context, item sample, now time.Time) erro
 		if full {
 			return ErrCapacity
 		}
-		return r.submitKnown(ctx, item, r.remember(item.key, a.StartsAt, a.EndsAt, now), now)
+		entry := r.remember(item.key, a.StartsAt, a.EndsAt, now)
+		entry.skipped = skipped
+		return r.submitKnown(ctx, item, entry, now)
 	case Accepted, Qualified:
 		return ErrConflict
 	}
@@ -260,11 +280,27 @@ func (r *Receiver) receive(ctx context.Context, item sample, now time.Time) erro
 func (r *Receiver) submitKnown(ctx context.Context, item sample, old *ordinaryStart, now time.Time) error {
 	end := item.vm.EndsAt
 	if end.After(now) {
+		// The wait may have transferred while the sample expired. Never
+		// submit it as a clear or let a retry close an unraised occurrence.
+		if !end.After(r.now()) {
+			if !old.submitted {
+				old.skipped = old.skipped.add(end)
+			}
+			return nil
+		}
 		if until := end.Add(admissionGrace); until.After(old.until) {
 			old.until = until
 			heap.Fix(&r.expiry, old.index)
 		}
-		return r.submit(ctx, item.alert)
+		if err := r.submit(ctx, item.alert); err != nil {
+			return err
+		}
+		old.submitted = true
+		old.skipped = nil
+		return nil
+	}
+	if !old.submitted && old.skipped.contains(end) {
+		return nil
 	}
 	if err := r.submit(ctx, item.alert); err != nil {
 		return err

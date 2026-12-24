@@ -20,6 +20,8 @@ type ordinaryStart struct {
 	key          Key
 	start, until time.Time
 	cleared      bool
+	submitted    bool
+	skipped      skippedEnds
 	index        int
 }
 
@@ -64,6 +66,8 @@ func (r *Receiver) remember(k Key, start, end, now time.Time) *ordinaryStart {
 	}
 	a.start = start
 	a.cleared = false
+	a.submitted = false
+	a.skipped = nil
 	if end.Before(now) {
 		end = now
 	}

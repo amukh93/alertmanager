@@ -98,6 +98,7 @@ type Policy struct {
 
 // Row is the native projection for a single logical resource.
 type Row struct {
+	checkpoint    bool // in-memory renewal still awaiting a batch commit
 	Permit        bool
 	RetireAfter   time.Time
 	Expired       bool // Only timer expiry permits a same-start retry.
@@ -112,6 +113,7 @@ type Row struct {
 	Hash          [32]byte
 	Watermark     uint64
 	WatermarkHash [32]byte
+	SkippedEnds   skippedEnds `json:",omitempty"`
 }
 
 // Remaining returns the bounded countdown at the supplied server time.
@@ -312,7 +314,15 @@ func (s *Store) save(tx *bolt.Tx, old, r Row) error {
 			return err
 		}
 	}
+	// Queue evidence belongs to the occurrence across timer expiry and
+	// re-admission. A real clear or a new start ends its lifetime.
+	if r.Occurrence == old.Occurrence && len(r.SkippedEnds) == 0 {
+		r.SkippedEnds = old.SkippedEnds
+	}
 	if r.State == Discarded {
+		if !r.Expired {
+			r.SkippedEnds = nil
+		}
 		r.Permit = false
 		r.Payload = nil
 		r.Policy = Policy{}
@@ -335,6 +345,7 @@ func (s *Store) save(tx *bolt.Tx, old, r Row) error {
 			}
 		}
 		if r.State == Pending {
+			r.checkpoint = false
 			s.hot[r.Key] = r
 		} else {
 			delete(s.hot, r.Key)
@@ -363,10 +374,11 @@ func enqueue(tx *bolt.Tx, r *Row, now time.Time, audit *Release) error {
 // Unverified with ErrConflict means contradictory evidence was fenced durably.
 // Use a pinned Owner for all subsequent events. A new policy is for first admission only.
 func (s *Store) Observe(e Event, p Policy, now time.Time) (State, error) {
-	return s.observeAt(e, p, now, nil, false)
+	return s.observeAt(e, p, now, nil, nil)
 }
 
-func (s *Store) observeAt(e Event, p Policy, now time.Time, clock func() time.Time, ordinaryRelease bool) (State, error) {
+func (s *Store) observeAt(e Event, p Policy, now time.Time, clock func() time.Time, handoff *skippedEnds) (State, error) {
+	ordinaryRelease := handoff != nil
 	if p.Owner == Immediate || p.Owner == "" && (!p.Types.Allows(e.Source) || p.Seconds == 0 || e.Critical && p.CriticalSeconds == 0) {
 		return Immediate, nil
 	}
@@ -389,9 +401,9 @@ func (s *Store) observeAt(e Event, p Policy, now time.Time, clock func() time.Ti
 	// Keep the arrival timestamp for classification. Never turn a firing
 	// into a clear because it waited behind another transaction.
 	if clock != nil && !e.Clear && !e.ValidUntil.After(clock()) {
-		return "", ErrConflict
+		return "", errExpiredInQueue
 	}
-	if state, err := s.renew(e, hash, now); err != nil || state != "" {
+	if state, err := s.renew(e, hash, now, ordinaryRelease); err != nil || state != "" {
 		return state, err
 	}
 	var result State
@@ -410,7 +422,10 @@ func (s *Store) observeAt(e Event, p Policy, now time.Time, clock func() time.Ti
 					}
 					result = Immediate
 					if e.Occurrence == old.Occurrence {
-						// An expired wait has transferred to ordinary ownership.
+						// Transfer retry evidence with ownership before removing the row.
+						if handoff != nil {
+							*handoff = old.SkippedEnds
+						}
 						if held(old.State) {
 							expired := old
 							expired.State = Discarded
@@ -421,7 +436,7 @@ func (s *Store) observeAt(e Event, p Policy, now time.Time, clock func() time.Ti
 						if err := tx.Bucket(activeIndex).Delete(old.Key.bytes()); err != nil {
 							return err
 						}
-						tx.OnCommit(func() { s.vmBound.Delete(old.Key) })
+						tx.OnCommit(func() { s.vmBound.Delete(old.Key); delete(s.hot, old.Key) })
 						return removeRecord(tx.Bucket(rows), old.Key.bytes())
 					}
 					if !held(old.State) {
