@@ -116,6 +116,16 @@ func conversionAdmissionGuard(next http.Handler, keys map[string][]byte, ready .
 		actor, kid, stamp := r.Header.Get(names[0]), r.Header.Get(names[1]), r.Header.Get(names[2])
 		seconds, err := strconv.ParseInt(stamp, 10, 64)
 		key, exists := keys[actor+"/"+kid]
+		if actor == "webhook-order" {
+			if readManaged {
+				http.Error(w, "invalid webhook operation", http.StatusUnauthorized)
+				return
+			}
+			// Conversion-enabled installs mount this same producer key under its original name.
+			if !exists {
+				key, exists = keys["webhookreceiver/"+kid]
+			}
+		}
 		if err != nil || strconv.FormatInt(seconds, 10) != stamp || seconds < time.Now().Unix()-60 || seconds > time.Now().Unix()+5 || !exists || len(key) < 32 || r.URL.RawQuery != "" || r.Header.Get("Content-Encoding") != "" {
 			http.Error(w, "invalid conversion admission", http.StatusUnauthorized)
 			return
@@ -140,7 +150,7 @@ func conversionAdmissionGuard(next http.Handler, keys map[string][]byte, ready .
 			http.Error(w, "invalid conversion admission", http.StatusUnauthorized)
 			return
 		}
-		if actor != "alertmanager-resolution" && !callbackReady() {
+		if actor != "alertmanager-resolution" && actor != "webhook-order" && !callbackReady() {
 			http.Error(w, "native conversion callback unavailable", http.StatusServiceUnavailable)
 			return
 		}

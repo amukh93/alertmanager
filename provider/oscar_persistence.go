@@ -12,6 +12,9 @@ import (
 // PersistenceReceipt records the exact outcome of one provider transaction.
 // Accept writes only local evidence after quota validation. Complete runs unlocked.
 type PersistenceReceipt struct {
+	// Ignored needs no stream slot or completion. Ordered carries the episode-bound copy.
+	Ignored  bool
+	Ordered  *alert.Alert
 	Ready    func() bool
 	Accept   func(*alert.Alert) error
 	Complete func(*alert.Alert) error

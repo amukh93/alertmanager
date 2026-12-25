@@ -538,6 +538,12 @@ func (a *Alerts) Put(ctx context.Context, alerts ...*alert.Alert) error {
 					continue
 				}
 			}
+			if receipt.Ignored {
+				continue
+			}
+			if receipt.Ordered != nil {
+				incoming = receipt.Ordered
+			}
 			if receipt.Ready != nil {
 				copy := *incoming
 				copy.PersistenceReady = receipt.Ready
@@ -604,6 +610,19 @@ func (a *Alerts) putLocked(ctx context.Context, messages *[]*provider.Alert, ale
 		// Check that there's an alert existing within the store before
 		// trying to merge.
 		if old, err := a.alerts.Get(fp); err == nil {
+			// Before the webhook order check: an ordered repeat is stored there and never reaches Merge.
+			// A replacing restore must store the journaled end exactly.
+			if ctx.Value(persistenceContext{}) == nil && ctx.Value(persistenceReplace{}) == nil {
+				keepAutoResolveClock(old, alrt)
+			}
+			if alrt.Annotations[alert.WebhookOrder] != "" {
+				if replacement, ignore := alert.OrderedWebhook(&old.Alert, alrt, time.Now()); ignore {
+					continue
+				} else if replacement != nil {
+					a.storeLocked(ctx, messages, replacement, true)
+					continue
+				}
+			}
 			// An identical private clear must leave the published source intact.
 			// Replacing it invalidates a concurrent terminal dispatch. Only a
 			// stored explicit clear proves success, never an expired firing.
@@ -615,11 +634,6 @@ func (a *Alerts) putLocked(ctx context.Context, messages *[]*provider.Alert, ale
 				continue
 			}
 			existing = true
-			// A replacing restore must store the journaled end exactly.
-			if ctx.Value(persistenceContext{}) == nil && ctx.Value(persistenceReplace{}) == nil {
-				keepAutoResolveClock(old, alrt)
-			}
-
 			// Merge alerts if there is an overlap in activity range.
 			if ctx.Value(persistenceReplace{}) == nil && ((alrt.EndsAt.After(old.StartsAt) && alrt.EndsAt.Before(old.EndsAt)) ||
 				(alrt.StartsAt.After(old.StartsAt) && alrt.StartsAt.Before(old.EndsAt))) {

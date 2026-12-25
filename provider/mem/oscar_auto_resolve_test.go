@@ -15,6 +15,7 @@ package mem
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -257,6 +258,30 @@ func TestReplacingRestoreKeepsItsExactEnd(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, end, stored.EndsAt)
 	require.Equal(t, time.Duration(0), stored.AutoResolveAfter)
+}
+
+// OSC-1807 stores an ordered webhook repeat without Merge. It must restart the alert's own clock too,
+// and an ordered clear must still end the alert at once.
+func TestOrderedWebhookRepeatKeepsTheAutoResolveClock(t *testing.T) {
+	alerts := storeOf(t)
+	start := time.Now().Add(-time.Minute).Truncate(time.Second)
+	order := func(kind byte, at time.Time) model.LabelSet {
+		return model.LabelSet{alert.WebhookOrder: model.LabelValue(fmt.Sprintf("v1:%064x:%c:%d", 1, kind, at.UnixMicro()))}
+	}
+	first := order('f', start)
+	first[AutoResolveAnnotation] = "24h"
+	put(t, alerts, post(start, start, start.Add(24*time.Hour), first))
+	for _, after := range []time.Duration{10 * time.Second, 20 * time.Second} {
+		at := start.Add(after)
+		stored := put(t, alerts, post(at, at, time.Time{}, order('f', at)))
+		require.Equal(t, start, stored.StartsAt)
+		require.Equal(t, at.Add(24*time.Hour), stored.EndsAt)
+		require.Equal(t, 24*time.Hour, stored.AutoResolveAfter)
+	}
+	at := start.Add(30 * time.Second)
+	stored := put(t, alerts, post(at, at, at, order('c', at)))
+	require.Equal(t, at, stored.EndsAt)
+	require.True(t, stored.Resolved())
 }
 
 // Code review r1 F3: a stored later sender end still wins over the inherited clock (26.4.6 result).
