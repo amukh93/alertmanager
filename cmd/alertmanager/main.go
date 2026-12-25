@@ -197,7 +197,7 @@ func run() int {
 	for _, binding := range *oscarConversionKeys {
 		name, path, ok := strings.Cut(binding, ":")
 		parts := strings.Split(name, "/")
-		if !ok || len(parts) != 2 || parts[1] != "v1" || (parts[0] != "smtpreceiver" && parts[0] != "webhookreceiver" && parts[0] != "trapreceiver" && parts[0] != "alertmanager-resolution") {
+		if !ok || len(parts) != 2 || parts[1] != "v1" || (parts[0] != "webhook-order" && parts[0] != "smtpreceiver" && parts[0] != "webhookreceiver" && parts[0] != "trapreceiver" && parts[0] != "alertmanager-resolution") {
 			logger.Error("invalid confined conversion admission binding")
 			return 1
 		}
@@ -219,7 +219,7 @@ func run() int {
 		conversionKeys[name] = key
 	}
 	var conversionCallbackKey []byte
-	if len(conversionKeys) > 0 {
+	if len(conversionKeys) > 1 || len(conversionKeys) == 1 && conversionKeys["webhook-order/v1"] == nil {
 		var err error
 		conversionCallbackKey, err = readOscarSilenceMutationKey(*oscarConversionCallbackKey)
 		if err != nil {

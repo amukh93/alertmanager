@@ -171,8 +171,9 @@ func (api *API) persistenceControls(a *alert.Alert, now time.Time) ([]persistenc
 }
 
 var (
-	errUnverified = errors.New("persistence authority unavailable")
-	errStale      = errors.New("stale persistence transition")
+	errIgnoredWebhook = errors.New("obsolete webhook transition")
+	errUnverified     = errors.New("persistence authority unavailable")
+	errStale          = errors.New("stale persistence transition")
 	// The owner answered and refused the request. It answers a stale term the same way.
 	errRefused = errors.New("refused by owner")
 	// The owner answered with another failure. An accepted wake tells if it concerns only this request.
@@ -241,6 +242,13 @@ func (p *nativePersistence) prepareLocked(a *alert.Alert, expected string, now t
 	}
 	if exists && managed && a.ManagedMember.Generation < old.ManagedGeneration {
 		return persistenceEvent{}, errStale
+	}
+	if expected == "" && exists && !managed && old.Source == "direct" && old.Operation == "commit" && a.Annotations[alert.WebhookOrder] != "" {
+		if replacement, ignore := alert.OrderedWebhook(&old.Alert, a, now); ignore {
+			return persistenceEvent{}, errIgnoredWebhook
+		} else if replacement != nil {
+			*a = *replacement // beginTransition owns this copy.
+		}
 	}
 	if exists && !managed && old.ReceiptID != "" {
 		if a.StartsAt.Before(old.StartsAt) || resolved && !a.StartsAt.Equal(old.StartsAt) {
@@ -397,7 +405,15 @@ func (p *nativePersistence) begin(ctx context.Context, a *alert.Alert) (provider
 
 func (p *nativePersistence) beginTransition(ctx context.Context, a *alert.Alert, expected string) (provider.PersistenceReceipt, error) {
 	key := identity(a)
+	ordered := expected == "" && a.Annotations[alert.WebhookOrder] != ""
+	if ordered {
+		copy := *a
+		a = &copy
+	}
 	e, held, err := p.prepareTransition(a, expected)
+	if errors.Is(err, errIgnoredWebhook) {
+		return provider.PersistenceReceipt{Ignored: true}, nil
+	}
 	if err != nil {
 		return provider.PersistenceReceipt{}, err
 	}
@@ -441,6 +457,9 @@ func (p *nativePersistence) beginTransition(ctx context.Context, a *alert.Alert,
 		}
 	}
 	var receipt provider.PersistenceReceipt
+	if ordered {
+		receipt.Ordered = a
+	}
 	if e.Resolved && held {
 		p.mu.RLock()
 		_, retiring := p.misses[key]

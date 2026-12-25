@@ -139,3 +139,16 @@ func TestConversionAdmissionExpiresWhileReadingBody(t *testing.T) {
 		require.False(t, called)
 	})
 }
+
+func TestWebhookOrderAdmission(t *testing.T) {
+	key := bytes.Repeat([]byte("a"), 32)
+	for _, actor := range []string{"webhook-order", "webhookreceiver"} {
+		guard := conversionAdmissionGuard(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			require.Equal(t, "webhook-order", conversionActor(r.Context()))
+			w.WriteHeader(204)
+		}), map[string][]byte{actor + "/v1": key}, func() bool { return false })
+		w := httptest.NewRecorder()
+		guard.ServeHTTP(w, conversionRequest([]byte("[]"), "webhook-order", key))
+		require.Equal(t, 204, w.Code)
+	}
+}

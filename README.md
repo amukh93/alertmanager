@@ -423,3 +423,15 @@ Apache License 2.0, see [LICENSE](https://github.com/prometheus/alertmanager/blo
 [hub]: https://hub.docker.com/r/prom/alertmanager/
 [circleci]: https://circleci.com/gh/prometheus/alertmanager
 [quay]: https://quay.io/repository/prometheus/alertmanager
+
+## OSCAR webhook ordering
+
+For profiles using OSC-1575, install the OSC-1807 binary and matching OSCAR Compose
+together on every replica before enabling the receiver and pack. Default installations
+bind `webhook-order/v1` to the existing webhook ingress key. Conversion installations
+use the existing webhook receiver binding. Only signed order requests to the alerts
+endpoint may supply `__oscar_webhook_order_v1`. This visible annotation carries the
+profile digest, firing or clear kind and original sender time in Unix microseconds.
+Receipt fallbacks convey source membership only. Comparisons require the same profile
+and labels. No ordering guarantee exists after a clock reset or loss of evidence.
+Remove opted-in mappings and drain active episodes before rolling back the pair.
